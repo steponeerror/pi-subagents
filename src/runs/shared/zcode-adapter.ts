@@ -52,6 +52,22 @@ export const ZCODE_DRIVER_BASE_DISALLOW = [
 export const ZCODE_DIRECT_BASE_DISALLOW = [...ZCODE_DRIVER_BASE_DISALLOW, "Agent"] as const;
 export const ZCODE_READ_ONLY_EXTRA_DISALLOW = ["Write", "Edit", "Bash"] as const;
 
+/**
+ * P1-1: the tools a top-level (direct) ZCode session can carry — the 20 of a
+ * GLM-5.3-Flash request captured on 2026-12-14 plus Glob, Grep, and WebSearch,
+ * which GLM-5.4 sessions also list; the retired wrapper carried the same
+ * `KNOWN_DIRECT_TOOLS` list. Limitation: direct mode narrows by denylist
+ * (`--disallowed-tools` has no allowlist form), so only these known names can
+ * be denied; a tool ZCode adds later is denied only once it is named here.
+ * The driver strategy has no such gap: its worker profile carries the exact
+ * whitelist.
+ */
+export const ZCODE_KNOWN_DIRECT_TOOLS = [
+	"Bash", "Edit", "Read", "Write", "Glob", "Grep", "WebSearch", "TodoRead", "TodoWrite", "WebFetch",
+	"Skill", "TaskStop", "ListModels", "CreateSession", "ForkSession", "InterruptSession", "ListSessions",
+	"ReadSession", "RenameSession", "SendToSession", "SendMessage", "WaitSessions", "mcp__codegraph__codegraph_explore",
+] as const;
+
 export const ZCODE_ENV_ALLOWLIST = [
 	"PATH", "HOME", "USERPROFILE", "USER", "LOGNAME", "TMPDIR",
 	"ZCODE_CLI_BIN", "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
@@ -186,7 +202,7 @@ export function validateExcludeTools(excludeTools: readonly string[] | undefined
 		// slashes. A wildcard is refused explicitly: exclusions only narrow, and a
 		// bare "*" reads as "exclude everything", which the adapter must not mean.
 		if (tool === "*" || !/^[A-Za-z0-9_:./\\/-]+$/.test(tool)) throw new Error(`Invalid ZCode excludeTools entry ${JSON.stringify(tool)}; expected ZCode or Pi tool names.`);
-		if (tool === "Agent") throw new Error("ZCode excludeTools cannot remove 'Agent': the driver launcher needs it to start the worker.");
+		if (tool.toLowerCase() === "agent") throw new Error("ZCode excludeTools cannot remove 'Agent': the driver launcher needs it to start the worker.");
 	}
 	return excludeTools;
 }
@@ -326,8 +342,10 @@ function resolveWorkerTools(adapter: ZCodeAdapterId, tools: readonly string[] | 
 		? [...new Set(tools.map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined))]
 		: [...(adapter === ZCODE_ADAPTER_ID ? ZCODE_READ_ONLY_TOOLS : ZCODE_WRITER_TOOLS)];
 	// Symmetric with excludeTools: the driver launcher starts the worker through
-	// the Agent tool, so the worker profile must never carry it either.
-	if (list.includes("Agent")) throw new Error("The ZCode tools whitelist cannot include 'Agent': the driver launcher needs it to start the worker.");
+	// the Agent tool, so the profile must never carry it either. Case-insensitive
+	// (P1-3): the mapping preserves the entry's own case, and ZCode-side names
+	// are conventionally capitalized but the refusal must not hinge on it.
+	if (list.some((tool) => tool.toLowerCase() === "agent")) throw new Error("The ZCode tools whitelist cannot include 'Agent': the driver launcher needs it to start the worker.");
 	const excluded = new Set((excludeTools ?? []).map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined));
 	list = list.filter((tool) => !excluded.has(tool));
 	// An empty tools list is not a narrowing in ZCode: it can read as "no limit",
@@ -503,6 +521,12 @@ export function resolveZCodeLaunch(input: {
 	const environmentValues: Record<string, string> = {};
 
 	const selection = input.override?.selection;
+	// P1-2: the context-window overlay needs the selection's providerId/modelId
+	// to ride on, and a resumed session keeps the model saved inside it, so an
+	// override would not apply anyway. Fail instead of silently dropping it.
+	if (input.contextWindow !== undefined && (selection === undefined || resumeSessionId !== undefined)) {
+		throw new Error("runner.contextWindow needs a pinned ZCode model; name it on the launch or in the agent frontmatter (a resumed session keeps the model saved inside it, so the override does not apply)");
+	}
 	if (selection && resumeSessionId === undefined) {
 		// The provider config mirrors ~/.zcode/profiles/*.json so the CLI cannot
 		// tell a per-run pin from an operator profile.
@@ -523,7 +547,11 @@ export function resolveZCodeLaunch(input: {
 					modelConfigRules: {
 						// runner.contextWindow: the same per-model overlay the retired
 						// wrapper's --context-window wrote into its derived profile; ZCode
-						// derives its auto-compaction threshold from it.
+						// derives its auto-compaction threshold from it. Real log evidence
+						// (GLM-5.3-Flash, ~/.zcode/cli/log/zcode-2026-12-14.jsonl):
+						// "contextWindow":120000,"effectiveContextWindow":99000,...,
+						// "outputReserveTokens":21000 and "threshold":86000 —
+						// threshold = window − 21000 − 13000.
 						providerModelRules: input.contextWindow !== undefined
 							? [{ providerId: selection.providerId, modelId: selection.modelId, config: { properties: { contextWindow: input.contextWindow } } }]
 							: [],
@@ -557,10 +585,20 @@ export function resolveZCodeLaunch(input: {
 	}
 
 	const baseDisallow = strategy === "driver" ? ZCODE_DRIVER_BASE_DISALLOW : ZCODE_DIRECT_BASE_DISALLOW;
+	// The whitelist mapping (and its fail-closed checks) runs for both strategies
+	// (P1-1); driver writes it into the worker profile below. Direct mode has no
+	// profile to carry it, so it narrows by denylist instead: deny every known
+	// direct tool the whitelist omits — the retired wrapper's rule. The mapping
+	// always re-adds RespondToCoordinator, so it is never denied.
+	const workerTools = resolveWorkerTools(input.adapter, input.tools, input.override?.excludeTools);
+	const directKnownDeny = strategy === "direct" && input.tools !== undefined && input.tools.length > 0
+		? ZCODE_KNOWN_DIRECT_TOOLS.filter((tool) => !workerTools.includes(tool))
+		: [];
 	const disallow = [...new Set([
 		...baseDisallow,
 		...(input.adapter === ZCODE_ADAPTER_ID ? ZCODE_READ_ONLY_EXTRA_DISALLOW : []),
 		...(input.override?.excludeTools ?? []).map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined),
+		...directKnownDeny,
 	])];
 
 	let profilePath: string | undefined;
@@ -578,7 +616,6 @@ export function resolveZCodeLaunch(input: {
 		sweepStaleWorkerProfiles(userAgentsDir, Date.now());
 		const profileName = `pislim-${process.pid}-${input.stepIndex}-${crypto.randomBytes(3).toString("hex")}`;
 		profilePath = path.join(userAgentsDir, `${profileName}.md`);
-		const workerTools = resolveWorkerTools(input.adapter, input.tools, input.override?.excludeTools);
 		const descriptor = fs.openSync(profilePath, "wx", 0o600);
 		try {
 			fs.writeFileSync(descriptor, [
@@ -633,8 +670,9 @@ function finalizeLaunch(
 ): ReturnType<typeof resolveZCodeLaunch> {
 	const prefix = [...(input.commandPrefixArgs ?? [])];
 	const values = Object.keys(environmentValues).length > 0 ? environmentValues : undefined;
+	const strategy: ZCodeExecutionStrategy = input.resumeSessionId !== undefined ? "direct" : input.strategy ?? "driver";
 	const parser = createZCodeJsonlParser({
-		strategy: input.resumeSessionId !== undefined ? "direct" : input.strategy ?? "driver",
+		strategy,
 		...(input.callbacks !== undefined ? { callbacks: input.callbacks } : {}),
 		...(input.usageBudget !== undefined ? { usageBudget: input.usageBudget } : {}),
 	});
@@ -655,7 +693,11 @@ function finalizeLaunch(
 				if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(result.version)) throw new Error(`Unsupported ZCode version response: ${JSON.stringify(result.version)}.`);
 				// The launch flags ZCode must document for this adapter to work. Never
 				// require "--output-format" here: help need not spell its value.
-				for (const required of ["zcode ", "--prompt", "--cwd", "--mode", "--disallowed-tools", "--agent-always-background", "--attach", "--resume", "--no-color"]) {
+				// P2-1: direct launches never pass --agent-always-background, so it is
+				// required for the driver strategy only; both strategies deliver the
+				// disallow list and can receive an oversized prompt via --attach.
+				const requiredHelp = ["zcode ", "--prompt", "--cwd", "--mode", "--disallowed-tools", "--attach", "--resume", "--no-color", ...(strategy === "driver" ? ["--agent-always-background"] : [])];
+				for (const required of requiredHelp) {
 					if (!result.help.includes(required)) throw new Error(`ZCode help does not document required option ${JSON.stringify(required)}.`);
 				}
 				assertNotOldZCodeDesktopBinary(result.binaryPath);

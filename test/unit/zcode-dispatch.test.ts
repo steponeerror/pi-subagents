@@ -289,14 +289,24 @@ describe("ZCode adapter registration and contract", () => {
 		fs.writeFileSync(path.join(agentsDir, "zc-frac-window.md"), runner("  adapter: zcode\n  contextWindow: 100.5\n").replace("name: placeholder", "name: zc-frac-window"), "utf-8");
 		fs.writeFileSync(path.join(agentsDir, "zc-bad-strategy.md"), runner("  adapter: zcode\n  strategy: subagent\n").replace("name: placeholder", "name: zc-bad-strategy"), "utf-8");
 		fs.writeFileSync(path.join(agentsDir, "codex-window.md"), runner("  adapter: codex-exec\n  contextWindow: 100000\n").replace("name: placeholder", "name: codex-window"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "claude-strategy.md"), runner("  adapter: claude-code\n  strategy: direct\n").replace("name: placeholder", "name: claude-strategy"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "pi-strategy.md"), "---\nname: pi-strategy\ndescription: placeholder\nrunner:\n  type: pi\n  strategy: direct\n---\nReview.\n", "utf-8");
 		const discovered = discoverAgentsAll(dir);
 		const tuned = discovered.project.find((candidate) => candidate.name === "zc-tuned");
 		const tunedRunner = tuned?.runner?.type === "external-cli" ? tuned.runner : undefined;
 		assert.equal(tunedRunner?.contextWindow, 100000);
 		assert.equal(tunedRunner?.strategy, "direct");
-		for (const bad of ["zc-low-window", "zc-frac-window", "zc-bad-strategy", "codex-window"]) {
+		const expectedError: Record<string, RegExp> = {
+			"zc-low-window": /contextWindow must be an integer/,
+			"zc-frac-window": /contextWindow must be an integer/,
+			"zc-bad-strategy": /strategy must be 'driver' or 'direct'/,
+			"codex-window": /unsupported fields: contextWindow/,
+			"claude-strategy": /unsupported fields: strategy/,
+			"pi-strategy": /only 'type' is supported/,
+		};
+		for (const [bad, pattern] of Object.entries(expectedError)) {
 			assert.equal(discovered.project.some((candidate) => candidate.name === bad), false, `${bad} must fail to load`);
-			assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === bad)?.error ?? "", /contextWindow|strategy/);
+			assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === bad)?.error ?? "", pattern);
 		}
 	});
 

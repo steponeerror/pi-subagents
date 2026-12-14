@@ -20,6 +20,7 @@ import {
 	validateExcludeTools,
 	ZCODE_DIRECT_BASE_DISALLOW,
 	ZCODE_DRIVER_BASE_DISALLOW,
+	ZCODE_KNOWN_DIRECT_TOOLS,
 	ZCODE_READ_ONLY_EXTRA_DISALLOW,
 	type ZCodeOverride,
 } from "../../src/runs/shared/zcode-adapter.ts";
@@ -334,6 +335,50 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 		assert.match(launch.prompt, /Follow-up/);
 		assert.ok(!argsText.includes("--agent-always-background"));
 	});
+
+	it("narrows a direct launch by denying the known tools the whitelist omits (P1-1)", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["read", "grep"] });
+		assert.equal(launch.temporaryFiles.length, 0, "direct mode writes no worker profile even with a whitelist");
+		const disallowed = launch.args[launch.args.indexOf("--disallowed-tools") + 1]!.split(" ");
+		for (const tool of ZCODE_KNOWN_DIRECT_TOOLS) {
+			const kept = tool === "Read" || tool === "Grep";
+			assert.equal(disallowed.includes(tool), !kept, `whitelisted ${tool} must stay allowed; every other known tool must be denied`);
+		}
+		assert.ok(disallowed.includes("Agent"), "the launcher's Agent tool stays denied in direct mode");
+		assert.ok(!disallowed.includes("RespondToCoordinator"), "RespondToCoordinator is never denied");
+		assert.ok(!launch.args.includes("--attach"), "a short direct prompt still travels inline");
+	});
+
+	it("leaves the direct argv byte-identical when no tools whitelist is given (P1-1)", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		assert.deepEqual(launch.args, [
+			"--cwd", h.dir,
+			"--mode", "yolo",
+			"--no-color",
+			"--output-format", "stream-json",
+			"--prompt", "Task body\n\n<subagent_context_rules>\nEvery step of this run pays for its whole conversation again, so keep what enters it small.\n- Read returns at most about 64 KB (roughly 1,000-1,600 lines) and silently drops the rest. Check the size first (`wc -c`, `wc -l`). Files over 30 KB: locate what you need with `grep -n`, then read only those line ranges (`offset` / `limit`, 400 lines at a time).\n- Read each file once and reuse what is already in this conversation; do not read again to confirm.\n- Bound command output: `| head -n 80`, `| tail -n 80`, `wc -l`; `git log --oneline -n 20`, `git diff --stat`, `rg -n <pattern> <dir> | head -n 60`. Never `cat` a whole file.\n- Search before reading (`rg -n` / `grep -rn` with a directory); in a repo with a `.codegraph/` directory use `codegraph explore \"...\"` first.\n- Long reports, logs and generated material go to files on disk; excerpts pasted into the conversation stay under 60 lines.\n</subagent_context_rules>\n",
+			"--disallowed-tools", [...ZCODE_DIRECT_BASE_DISALLOW, ...ZCODE_READ_ONLY_EXTRA_DISALLOW].join(" "),
+		]);
+	});
+
+	it("fails a direct launch whose whitelist maps to no ZCode tool (P1-1)", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
+			/maps to no ZCode tools/,
+			"direct mode runs the same mapping checks as driver before the CLI starts",
+		);
+	});
+
+	it("refuses a lowercase agent entry in a direct launch's whitelist (P1-1)", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
+			/cannot include 'Agent'/,
+		);
+	});
 });
 
 describe("budgets and binary selection", () => {
@@ -362,6 +407,23 @@ describe("preflight spec", () => {
 		assert.throws(() => validate({ binaryPath: h.command, binaryMtimeMs: 0, version: "not-semver", help: "", cacheHit: false }));
 		assert.doesNotThrow(() => validate({ binaryPath: h.command, binaryMtimeMs: 0, version: "4.2.0", help: "--output-format stream-json zcode --prompt --cwd --mode --disallowed-tools --agent-always-background --attach --resume --no-color", cacheHit: false }), "--output-format must not be required help text");
 		assert.throws(() => validate({ binaryPath: h.command, binaryMtimeMs: 0, version: "4.2.0", help: "zcode usage --prompt --cwd --mode --agent-always-background --attach --resume --no-color", cacheHit: false }), /--disallowed-tools/);
+	});
+
+	it("requires --agent-always-background only for driver launches (P2-1)", () => {
+		const h = launchHarness();
+		const driver = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const direct = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		const mk = (help: string) => ({ binaryPath: h.command, binaryMtimeMs: 0, version: "4.2.0", help, cacheHit: false });
+		const fullHelp = "zcode usage --prompt --cwd --mode --disallowed-tools --agent-always-background --attach --resume --no-color";
+		const noAlwaysBackground = fullHelp.replace("--agent-always-background ", "");
+		assert.doesNotThrow(() => direct.preflight.validate!(mk(noAlwaysBackground)), "direct launches never pass --agent-always-background, so help need not document it");
+		assert.doesNotThrow(() => driver.preflight.validate!(mk(fullHelp)));
+		assert.throws(() => driver.preflight.validate!(mk(noAlwaysBackground)), /--agent-always-background/);
+		// Both strategies deliver the disallow list and can receive an oversized prompt.
+		const noAttach = fullHelp.replace("--attach ", "");
+		assert.throws(() => direct.preflight.validate!(mk(noAttach)), /--attach/);
+		const noDisallowed = noAttach.replace("--disallowed-tools ", "");
+		assert.throws(() => direct.preflight.validate!(mk(noDisallowed)), /--disallowed-tools/);
 	});
 });
 
@@ -494,6 +556,11 @@ describe("launch surface review fixes", () => {
 			/cannot include 'Agent'/,
 			"the launcher needs the Agent tool, so the whitelist must not carry it either",
 		);
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
+			/cannot include 'Agent'/,
+			"the Agent refusal is case-insensitive (P1-3)",
+		);
 	});
 
 	it("drops wildcarded passthrough tool names instead of carrying the star (P2-1)", () => {
@@ -516,6 +583,24 @@ describe("contextWindow launch option", () => {
 		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, [
 			{ providerId: "account:env", modelId: "GLM-5.4", config: { properties: { contextWindow: 100_000 } } },
 		]);
+	});
+
+	it("fails the launch when contextWindow is given without a pinned model (P1-2)", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, contextWindow: 100_000 }),
+			/contextWindow needs a pinned ZCode model/,
+			"the overlay has nowhere to ride without a selection, so the launch fails instead of silently dropping it",
+		);
+	});
+
+	it("fails the launch when contextWindow is given for a resumed session (P1-2)", () => {
+		const h = launchHarness();
+		const override = resolveZCodeOverride({ model: "GLM-5.4:low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, contextWindow: 100_000, userAgentsDir: h.userAgentsDir }),
+			/resumed session keeps the model saved inside it/,
+		);
 	});
 
 	it("leaves the provider model rules empty when contextWindow is not given", () => {

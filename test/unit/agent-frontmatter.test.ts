@@ -329,6 +329,12 @@ describe("frontmatter comments", () => {
 		assert.deepEqual(toolsOf("tools: [read,\n  bash\n]"), ["read", "bash"]);
 	});
 
+	it("stops a flow-list join at a new top-level key and still reads the items (P2-4)", () => {
+		const parsed = parseFrontmatter("---\ntools: [read,\ndescription: x\n]\nname: worker\n---\nbody");
+		assert.deepEqual(parseFrontmatterList(parsed.frontmatter.tools), ["read"], "the truncated flow list keeps its items, without the dangling bracket");
+		assert.equal(parsed.frontmatter.description, "x", "the new top-level key stays an independent key");
+	});
+
 	it("keeps # inside quoted list items and block scalars", () => {
 		assert.deepEqual(toolsOf('tools:\n  - "a # b"\n  - bash'), ['"a # b"', "bash"]);
 		assert.deepEqual(parseFrontmatterList(parseFrontmatter('---\ndefaultReads: "notes #1.md"\n---\nbody').frontmatter.defaultReads), ["notes #1.md"]);

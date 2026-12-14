@@ -46,9 +46,12 @@ export function parseFrontmatterList(raw: string | undefined): string[] | undefi
 	if (raw === undefined) return undefined;
 	// YAML flow form: `[a, b]` is the same list as `a, b`. Only the exact surrounding
 	// brackets are stripped (matching across the newlines of a multi-line flow
-	// list), so a block or comma list never loses a real bracket.
+	// list), so a block or comma list never loses a real bracket. A flow list cut
+	// short by a new top-level key keeps its opening `[` without a closer
+	// (joinFlowListLines stops the join there); strip that dangling bracket too,
+	// so the truncated items still parse (P2-4).
 	const flow = raw.trim();
-	const inner = /^\[[\s\S]*\]$/.test(flow) ? flow.slice(1, -1) : flow;
+	const inner = /^\[[\s\S]*\]$/.test(flow) ? flow.slice(1, -1) : /^\[[\s\S]*$/.test(flow) ? flow.slice(1) : flow;
 	return inner
 		.split("\n")
 		.flatMap((line) => {
