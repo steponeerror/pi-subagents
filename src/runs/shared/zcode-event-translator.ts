@@ -1,0 +1,662 @@
+/**
+ * Transport-free translator for the ZCode CLI `stream-json` event stream.
+ *
+ * Phase 1 feeds this one JSON object per line from `runExternalCli`; a later
+ * phase can feed the same state machine from `app-server` notifications. The
+ * translator owns every ZCode-specific rule: root/child session separation,
+ * `ChildEvent` emission for the Pi status machine and transcript, usage
+ * accounting without double counting, and the provider-code 1308 quota abort.
+ */
+import type { ChildEvent, ChildMessage } from "../background/run-child-session.ts";
+import type { ExternalCliParserProgress, ExternalCliParserTerminal } from "./external-cli-runner.ts";
+
+export type ZCodeExecutionStrategy = "driver" | "direct";
+
+export interface ZCodeUsageBucket {
+	modelRequestCount: number;
+	inputTokens: number;
+	outputTokens: number;
+	totalTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	reasoningTokens: number;
+}
+
+export interface ZCodeUsageSummary {
+	root: ZCodeUsageBucket;
+	child: ZCodeUsageBucket;
+	total: ZCodeUsageBucket;
+}
+
+export interface ZCodeQuotaExhaustedInfo {
+	code: "1308";
+	resetAt?: string;
+	message: string;
+}
+
+export interface ZCodeTranslatorCallbacks {
+	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
+	onChildEvent?: (event: ChildEvent) => void;
+}
+
+/** ZCode has no tool-budget channel; a writer who sets one gets a launch error, not silence. */
+export interface ZCodeUsageBudget {
+	tokens?: { soft?: number; hard?: number };
+}
+
+/** Default hard ceiling on cumulative full-prompt tokens (equals the retired wrapper's --max-prompt-tokens default). */
+export const ZCODE_DEFAULT_USAGE_HARD_TOKENS = 15_000_000;
+
+/** The single error message used when a launch carries a toolBudget; keep the word "unsupported" greppable. */
+export function toolBudgetUnsupportedError(toolBudget: unknown): string {
+	return `ZCode adapter does not support toolBudget (received ${JSON.stringify(toolBudget)}); tool budgets are unsupported for external CLI runners.`;
+}
+
+export interface ZCodeEventTranslator {
+	/** Handle one parsed ZCode JSON event; returns the latest progress or undefined. */
+	handleEvent(event: Record<string, unknown>): ExternalCliParserProgress | undefined;
+	/** Inspect a stderr chunk for the ProviderBusinessError: [1308] quota failure. */
+	handleStderrChunk(chunk: string): ExternalCliParserProgress | undefined;
+	/** Record that an oversized non-terminal line was skipped; returns gentle progress. */
+	recordSkippedOversized(byteLength: number): ExternalCliParserProgress;
+	/** When a non-retryable 1308 or a turn.failed hit, return the aborting terminal immediately, otherwise undefined. */
+	getImmediateAbortTerminal(): (ExternalCliParserTerminal & { preservePreflightCache?: boolean; quotaResetAt?: string }) | undefined;
+	/** EOF settlement: the final report or failure terminal (with externalSessionId and merged usage). */
+	finish(): (ExternalCliParserTerminal & {
+		externalSessionId?: string;
+		rootSessionId?: string;
+		usage?: ZCodeUsageSummary;
+		quotaResetAt?: string;
+	}) | undefined;
+	getUsage(): ZCodeUsageSummary;
+	getExternalSessionId(): string | undefined;
+}
+
+const CHILD_SESSION_PREFIX = "sess_subagent_agent_";
+const TOOL_PROGRESS_THROTTLE_MS = 2_000;
+const MAX_TOOL_RESULT_TEXT_CHARS = 32 * 1024;
+const MAX_SUMMARY_CHARS = 160;
+/** The launcher replies with exactly this token after handing back; never treat it as the report. */
+const LAUNCHER_DONE_PATTERN = /^\s*DONE[\s.!]*$/;
+const QUOTA_RESET_PATTERN = /将在 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) 重置/;
+const STDERR_QUOTA_PATTERN = /^ProviderBusinessError:\s*\[1308\]/m;
+
+type ToolInputsEntry = { name: string; input: Record<string, unknown> | undefined; summary: string };
+type InFlightEntry = { name: string; summary: string; startedAt: number };
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((block) => (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string" ? (block as { text: string }).text : ""))
+		.join("");
+}
+
+function emptyBucket(): ZCodeUsageBucket {
+	return { modelRequestCount: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
+}
+
+function addUsage(target: ZCodeUsageBucket, usage: Record<string, unknown> | undefined): void {
+	if (!usage) return;
+	target.modelRequestCount += finiteNumber(usage.modelRequestCount) ?? 0;
+	target.inputTokens += finiteNumber(usage.inputTokens) ?? 0;
+	target.outputTokens += finiteNumber(usage.outputTokens) ?? 0;
+	target.totalTokens += finiteNumber(usage.totalTokens) ?? Math.max(0, (finiteNumber(usage.inputTokens) ?? 0) + (finiteNumber(usage.outputTokens) ?? 0));
+	target.cacheReadTokens += finiteNumber(usage.cacheReadTokens) ?? 0;
+	target.cacheWriteTokens += finiteNumber(usage.cacheWriteTokens) ?? 0;
+	target.reasoningTokens += finiteNumber(usage.reasoningTokens) ?? 0;
+}
+
+function sumBuckets(root: ZCodeUsageBucket, child: ZCodeUsageBucket): ZCodeUsageBucket {
+	return {
+		modelRequestCount: root.modelRequestCount + child.modelRequestCount,
+		inputTokens: root.inputTokens + child.inputTokens,
+		outputTokens: root.outputTokens + child.outputTokens,
+		totalTokens: root.totalTokens + child.totalTokens,
+		cacheReadTokens: root.cacheReadTokens + child.cacheReadTokens,
+		cacheWriteTokens: root.cacheWriteTokens + child.cacheWriteTokens,
+		reasoningTokens: root.reasoningTokens + child.reasoningTokens,
+	};
+}
+
+/**
+ * One-line tool argument summary, aligned with the retired zcode-subagent-watch
+ * formatting so operators see the same shape they already know.
+ */
+export function describeZCodeToolInput(toolName: string, input: unknown): string {
+	const args = record(input);
+	let summary = "";
+	if (args) {
+		if (toolName === "Bash" && typeof args.command === "string") summary = args.command;
+		else if ((toolName === "Read" || toolName === "Edit" || toolName === "Write") && typeof args.file_path === "string") summary = args.file_path;
+		else if ((toolName === "Grep" || toolName === "Glob") && typeof args.pattern === "string") summary = typeof args.path === "string" ? `${args.pattern} in ${args.path}` : args.pattern;
+		else if (toolName === "mcp__codegraph__codegraph_explore" && typeof args.query === "string") summary = args.query;
+		else if (toolName === "RespondToCoordinator" && typeof args.summary === "string") summary = args.summary;
+		else {
+			for (const key of ["file_path", "path", "query", "command", "url"]) {
+				if (typeof args[key] === "string" && (args[key] as string).length > 0) {
+					summary = args[key] as string;
+					break;
+				}
+			}
+			if (!summary) {
+				try {
+					summary = JSON.stringify(args) ?? "";
+				} catch {
+					summary = "";
+				}
+			}
+		}
+	}
+	summary = summary.replace(/\s+/g, " ").trim();
+	if (summary.length > MAX_SUMMARY_CHARS) summary = `${summary.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
+	return summary;
+}
+
+function truncateToolResultText(text: string): string {
+	if (text.length <= MAX_TOOL_RESULT_TEXT_CHARS) return text;
+	return `${text.slice(0, MAX_TOOL_RESULT_TEXT_CHARS)}\n… [truncated]`;
+}
+
+export function createZCodeEventTranslator(input: {
+	strategy: ZCodeExecutionStrategy;
+	callbacks?: ZCodeTranslatorCallbacks;
+	now?: () => number;
+	usageBudget?: ZCodeUsageBudget;
+}): ZCodeEventTranslator {
+	const strategy = input.strategy;
+	const callbacks = input.callbacks ?? {};
+	const now = input.now ?? Date.now;
+	const hardUsageTokens = Math.max(0, input.usageBudget?.tokens?.hard ?? ZCODE_DEFAULT_USAGE_HARD_TOKENS);
+	const softUsageTokens = input.usageBudget?.tokens?.soft;
+
+	let eventCount = 0;
+	let rootSessionId: string | null = null;
+	let lastChildSessionId: string | null = null;
+	const childSessionIds = new Set<string>();
+	let rootAgentToolCallId: string | null = null;
+	let rootAgentResult: Record<string, unknown> | undefined;
+	const rootOtherTools = new Set<string>();
+	let childAgentEndStatus: string | null = null;
+
+	let observedModel: string | undefined;
+	let observedThinking: string | undefined;
+	let observedContextLimit: number | undefined;
+
+	const toolInputs = new Map<string, ToolInputsEntry>();
+	const inFlightTools = new Map<string, InFlightEntry>();
+	const lastToolProgressAt = new Map<string, number>();
+	let workerToolCount = 0;
+	let workRequests = 0;
+
+	let liveWorkerUsage: ZCodeUsageBucket | undefined;
+	const rootUsage = emptyBucket();
+	const childUsage = emptyBucket();
+	let rootTurns = 0;
+	let childTurns = 0;
+	let rootResultType: string | null = null;
+	let childResultType: string | null = null;
+	let childReport: string | undefined;
+	let directReport: string | undefined;
+	let finalResult: { response: string; usage: Record<string, unknown> | undefined } | undefined;
+
+	let abortTerminal: (ExternalCliParserTerminal & { preservePreflightCache?: boolean; quotaResetAt?: string }) | undefined;
+	let plainFailTerminal: ExternalCliParserTerminal | undefined;
+	let quotaInfo: ZCodeQuotaExhaustedInfo | undefined;
+	let skippedOversizedLines = 0;
+	let softBudgetNotified = false;
+
+	const isChild = (sessionId: string | null): boolean => sessionId !== null && (sessionId.startsWith(CHILD_SESSION_PREFIX) || childSessionIds.has(sessionId));
+
+	const classify = (sessionId: string | null): "child" | "root" | "unknown" => {
+		if (sessionId === null) return "unknown";
+		if (isChild(sessionId)) return "child";
+		if (rootSessionId === null || rootSessionId === sessionId) {
+			rootSessionId ??= sessionId;
+			return "root";
+		}
+		return "unknown";
+	};
+
+	// Driver translates only the child session; direct treats the root as the work session.
+	const isWorkSession = (kind: "child" | "root" | "unknown"): boolean => (strategy === "driver" ? kind === "child" : kind === "root");
+
+	const progress = (phase: string, message?: string): ExternalCliParserProgress => ({ phase, eventCount, ...(message !== undefined ? { message } : {}) });
+
+	/**
+	 * Cumulative full-prompt tokens across both sessions plus live per-request
+	 * updates. ZCode's usageInputTokens already includes cache-hit tokens (the
+	 * retired wrapper verified this by wire capture on 2026-12-14), so cache
+	 * read/write tokens are never stacked on top.
+	 */
+	const fullPromptTokens = (): number => {
+		let total = rootUsage.inputTokens + childUsage.inputTokens;
+		if (liveWorkerUsage) total += liveWorkerUsage.inputTokens;
+		return total;
+	};
+
+	/** Returns a soft-limit warning progress once; sets the abort terminal at the hard cap. */
+	const enforceUsageBudget = (): ExternalCliParserProgress | undefined => {
+		const total = fullPromptTokens();
+		if (total > hardUsageTokens) {
+			if (abortTerminal?.error?.includes("usage budget")) return undefined;
+			abortTerminal = { state: "failed", error: `ZCode usage budget exceeded: ${total} full-prompt tokens > hard cap ${hardUsageTokens}.` };
+			return progress("failed", abortTerminal.error);
+		}
+		if (softUsageTokens !== undefined && !softBudgetNotified && total > softUsageTokens) {
+			softBudgetNotified = true;
+			return progress("thinking", `usage budget soft limit exceeded: ${total} full-prompt tokens > soft cap ${softUsageTokens}.`);
+		}
+		return undefined;
+	};
+
+	const childEvent = (event: ChildEvent): void => {
+		callbacks.onChildEvent?.(event);
+	};
+
+	const extractResetAt = (text: string): string | undefined => QUOTA_RESET_PATTERN.exec(text)?.[1];
+
+	const markQuotaExhausted = (messageSource: string): void => {
+		if (abortTerminal) return;
+		const resetAt = extractResetAt(messageSource);
+		const resets = resetAt ? ` Quota resets at ${resetAt}.` : " Quota reset time unknown.";
+		quotaInfo = { code: "1308", ...(resetAt !== undefined ? { resetAt } : {}), message: `ZCode 5-hour quota exhausted (provider code 1308; non-retryable).${resets}` };
+		abortTerminal = { state: "failed", error: quotaInfo.message, preservePreflightCache: true, ...(resetAt !== undefined ? { quotaResetAt: resetAt } : {}) };
+	};
+
+	const formatToolStartMessage = (): string => {
+		const entries = [...inFlightTools.values()];
+		const latest = entries.at(-1);
+		if (!latest) return "";
+		const running = `req #${workRequests}, ${workerToolCount} tools`;
+		if (entries.length > 1) return `→ ${latest.name}: ${latest.summary} (+${entries.length - 1} running, ${running})`;
+		return `→ ${latest.name}: ${latest.summary} (${running})`;
+	};
+
+	const switchToRemainingToolMessage = (finished: InFlightEntry, failed: boolean): ExternalCliParserProgress => {
+		const remaining = [...inFlightTools.values()];
+		if (remaining.length > 0) {
+			const latest = remaining.at(-1)!;
+			return progress("tool", `→ ${latest.name}: ${latest.summary} (+${remaining.length - 1} running, req #${workRequests}, ${workerToolCount} tools)`);
+		}
+		return progress("thinking", `← ${finished.name} ${failed ? "FAILED" : "ok"} · thinking (req #${workRequests}, ${workerToolCount} tools)`);
+	};
+
+	const handleToolUpdated = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
+		const kind = stringValue(payload.kind);
+		const toolCallId = stringValue(payload.toolCallId);
+		if (!kind || !toolCallId) return undefined;
+		const sessionKind = classify(sessionId);
+
+		if (kind === "scheduled") {
+			const toolName = stringValue(payload.toolName) ?? "unknown";
+			const toolInput = record(payload.input);
+			toolInputs.set(toolCallId, { name: toolName, input: toolInput, summary: describeZCodeToolInput(toolName, toolInput) });
+			if (sessionKind === "root" && toolName === "Agent") rootAgentToolCallId = toolCallId;
+			return undefined;
+		}
+
+		if (kind === "started") {
+			const entry = toolInputs.get(toolCallId);
+			const toolName = entry?.name ?? stringValue(payload.toolName) ?? "unknown";
+			if (strategy === "driver" && sessionKind === "root" && toolName !== "Agent") {
+				// In driver mode the launcher is only supposed to run one Agent call;
+				// any other root tool means the driver agent overstepped its single-call
+				// contract. In direct mode the root session IS the worker.
+				rootOtherTools.add(toolCallId);
+				return undefined;
+			}
+			if (!isWorkSession(sessionKind)) return undefined;
+			inFlightTools.set(toolCallId, { name: toolName, summary: entry?.summary ?? describeZCodeToolInput(toolName, undefined), startedAt: now() });
+			workerToolCount += 1;
+			childEvent({ type: "tool_execution_start", toolCallId, toolName, args: entry?.input ?? {} });
+			return progress("tool", formatToolStartMessage());
+		}
+
+		if (kind === "progress") {
+			const entry = inFlightTools.get(toolCallId);
+			if (!entry) return undefined;
+			const emittedAt = lastToolProgressAt.get(toolCallId);
+			const at = now();
+			if (emittedAt !== undefined && at - emittedAt < TOOL_PROGRESS_THROTTLE_MS) return undefined;
+			lastToolProgressAt.set(toolCallId, at);
+			const elapsedSeconds = Math.max(0, Math.round((finiteNumber(payload.elapsedMs) ?? 0) / 1000));
+			const outputBytes = finiteNumber(payload.outputBytes) ?? 0;
+			const outputLabel = outputBytes >= 1024 ? `${(outputBytes / 1024).toFixed(1)}KB out` : `${outputBytes}B out`;
+			return progress("tool", `→ ${entry.name}: ${entry.summary} (${elapsedSeconds}s, ${outputLabel})`);
+		}
+
+		if (kind === "result" || kind === "error") {
+			// ZCode result/error events carry no toolName; recover it from the earlier scheduled/started records.
+			const entry = toolInputs.get(toolCallId) ?? inFlightTools.get(toolCallId);
+			const toolName = entry?.name ?? "unknown";
+			const failed = kind === "error";
+			const errorPart = record(payload.error);
+			const resultPart = record(payload.result);
+			const resultText = failed
+				? stringValue(errorPart?.message) ?? "tool failed"
+				: resultPart
+					? textOf(resultPart.content)
+					: textOf(payload.content);
+
+			if (sessionKind === "root") {
+				if (toolCallId === rootAgentToolCallId) {
+					if (resultPart) rootAgentResult = resultPart;
+					else rootAgentResult = { success: !failed, content: [{ type: "text", text: resultText }] };
+				} else if (rootOtherTools.has(toolCallId) || toolName !== "Agent") {
+					rootOtherTools.add(toolCallId);
+				}
+				toolInputs.delete(toolCallId);
+				return undefined;
+			}
+
+			if (!isWorkSession(sessionKind)) return undefined;
+			const started = inFlightTools.get(toolCallId) ?? { name: toolName, summary: entry?.summary ?? "", startedAt: now() };
+			inFlightTools.delete(toolCallId);
+			lastToolProgressAt.delete(toolCallId);
+			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: failed } as ChildEvent);
+			const message = {
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				isError: failed,
+				content: [{ type: "text", text: truncateToolResultText(resultText) }],
+				timestamp: now(),
+			} as ChildMessage;
+			childEvent({ type: "message_end", message });
+			return switchToRemainingToolMessage(started, failed);
+		}
+
+		return undefined;
+	};
+
+	const handleSessionUpdated = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
+		const childSessionId = stringValue(payload.childSessionId);
+		if (childSessionId !== undefined) {
+			childSessionIds.add(childSessionId);
+			lastChildSessionId = childSessionId;
+			const parentToolCallId = stringValue(payload.parentToolCallId);
+			if (parentToolCallId !== undefined) rootAgentToolCallId = parentToolCallId;
+			const status = stringValue(payload.status);
+			if (status === "completed" || status === "failed") childAgentEndStatus = status;
+			return undefined;
+		}
+
+		if (payload.type === "model_request_failed") {
+			const message = stringValue(payload.message) ?? stringValue(payload.providerErrorMessage) ?? stringValue(payload.reason) ?? "";
+			const errorCode = payload.providerErrorCode === undefined ? undefined : String(payload.providerErrorCode);
+			const statusCode = finiteNumber(payload.statusCode);
+			const retryable = payload.retryable;
+			if (errorCode === "1308" || (statusCode === 429 && retryable === false && /\[1308\]/.test(message))) {
+				markQuotaExhausted(message);
+				return progress("failed", quotaInfo ? `quota exhausted (1308)${quotaInfo.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}` : "quota exhausted (1308)");
+			}
+			return undefined;
+		}
+
+		const sessionKind = classify(sessionId);
+		const modelSelection = record(payload.modelSelection);
+		if (modelSelection && isWorkSession(sessionKind)) {
+			const options = record(modelSelection.options);
+			observedModel = stringValue(modelSelection.modelId) ?? observedModel;
+			observedThinking = stringValue(payload.effectiveReasoningLevel) ?? stringValue(options?.reasoningLevel) ?? observedThinking;
+			observedContextLimit = finiteNumber(payload.contextWindow) ?? observedContextLimit;
+			callbacks.onAttemptStart?.({
+				model: observedModel,
+				thinking: observedThinking,
+				contextLimit: observedContextLimit,
+			});
+		}
+
+		// Per-model-request live usage on the work session: displayed mid-run, folded
+		// into the authoritative buckets at turn boundaries to avoid double counting.
+		const usage = record(payload.usage);
+		if (usage && stringValue(payload.stopReason) !== undefined && isWorkSession(sessionKind)) {
+			liveWorkerUsage ??= emptyBucket();
+			addUsage(liveWorkerUsage, usage);
+		}
+		return undefined;
+	};
+
+	const assistantUsage = (usage: Record<string, unknown> | undefined): ChildMessage["usage"] => {
+		if (!usage) return undefined;
+		return {
+			input: finiteNumber(usage.inputTokens) ?? 0,
+			output: finiteNumber(usage.outputTokens) ?? 0,
+			cacheRead: finiteNumber(usage.cacheReadTokens) ?? 0,
+			cacheWrite: finiteNumber(usage.cacheWriteTokens) ?? 0,
+		};
+	};
+
+	const emitAssistantMessageEnd = (text: string, usage: Record<string, unknown> | undefined, timestamp: number): void => {
+		const message: ChildMessage = {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			...(observedModel !== undefined ? { model: observedModel } : {}),
+			...(usage !== undefined ? { usage: assistantUsage(usage) } : {}),
+			timestamp,
+		} as ChildMessage;
+		childEvent({ type: "message_end", message });
+	};
+
+	const handleTurnCompleted = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
+		const sessionKind = classify(sessionId);
+		const usage = record(payload.usage);
+		const response = typeof payload.response === "string" ? payload.response : "";
+		const resultType = stringValue(payload.resultType) ?? null;
+		const timestamp = now();
+
+		if (sessionKind === "child") {
+			childTurns += 1;
+			if (usage) {
+				addUsage(childUsage, usage);
+				liveWorkerUsage = undefined;
+			} else if (liveWorkerUsage) {
+				// A completed turn without its own usage block: fold in the live
+				// per-request accumulation so cancelled turns still count their tokens.
+				childUsage.modelRequestCount += liveWorkerUsage.modelRequestCount;
+				childUsage.inputTokens += liveWorkerUsage.inputTokens;
+				childUsage.outputTokens += liveWorkerUsage.outputTokens;
+				childUsage.totalTokens += liveWorkerUsage.totalTokens;
+				childUsage.cacheReadTokens += liveWorkerUsage.cacheReadTokens;
+				childUsage.cacheWriteTokens += liveWorkerUsage.cacheWriteTokens;
+				childUsage.reasoningTokens += liveWorkerUsage.reasoningTokens;
+				liveWorkerUsage = undefined;
+			}
+			if (resultType !== null) childResultType = resultType;
+			if (response.length > 0) childReport = response;
+			if (strategy === "driver") emitAssistantMessageEnd(response, usage, timestamp);
+			return progress("completing", `[worker] finished (in ${childUsage.inputTokens} / out ${childUsage.outputTokens}) · finalizing…`);
+		}
+
+		if (sessionKind === "root") {
+			rootTurns += 1;
+			addUsage(rootUsage, usage);
+			liveWorkerUsage = undefined;
+			if (resultType !== null) rootResultType = resultType;
+			if (strategy === "direct") {
+				if (response.length > 0) directReport = response;
+				emitAssistantMessageEnd(response, usage, timestamp);
+			}
+			return progress("completing", `[launcher] turn finished · finalizing…`);
+		}
+
+		return undefined;
+	};
+
+	const handleTurnStarted = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
+		const sessionKind = classify(sessionId);
+		if (!isWorkSession(sessionKind)) return undefined;
+		workRequests += 1;
+		if (inFlightTools.size === 0) {
+			const label = strategy === "driver" ? "[worker] " : "";
+			return progress("thinking", `${label}thinking (req #${workRequests})`);
+		}
+		return undefined;
+	};
+
+	const handleModelStreaming = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
+		const kind = stringValue(payload.kind);
+		if (kind !== "start") return undefined;
+		const sessionKind = classify(sessionId);
+		if (!isWorkSession(sessionKind)) return undefined;
+		workRequests += 1;
+		if (inFlightTools.size === 0) {
+			const label = strategy === "driver" ? "[worker] " : "";
+			return progress("thinking", `${label}thinking (req #${workRequests})`);
+		}
+		return undefined;
+	};
+
+	const handleTopLevelResult = (event: Record<string, unknown>): ExternalCliParserProgress | undefined => {
+		const response = typeof event.response === "string" ? event.response : "";
+		const usage = record(event.usage);
+		finalResult = { response, usage };
+		// `result.usage` mirrors the root session's own turn.completed usage; only
+		// fold it in when no root turn.completed was ever seen, so the same tokens
+		// are never counted twice.
+		if (rootTurns === 0) addUsage(rootUsage, usage);
+		return progress("completing", strategy === "driver" ? "[launcher] handing back · finalizing…" : "finalizing…");
+	};
+
+	const handleTurnFailed = (payload: Record<string, unknown>): ExternalCliParserProgress | undefined => {
+		const error = record(payload.error);
+		const errorCode = error?.code === undefined ? undefined : String(error.code);
+		const attribution = record(error?.attribution);
+		const providerErrorCode = attribution?.providerErrorCode === undefined ? undefined : String(attribution.providerErrorCode);
+		const message = stringValue(error?.message) ?? "ZCode turn failed.";
+		if (errorCode === "1308" || providerErrorCode === "1308") {
+			markQuotaExhausted(`${message}`);
+			return progress("failed", `quota exhausted (1308)${quotaInfo?.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}`);
+		}
+		plainFailTerminal = { state: "failed", error: message };
+		return progress("failed", message);
+	};
+
+	return {
+		handleEvent(event) {
+			const type = stringValue(event.type);
+			const payload = record(event.payload);
+			const sessionId = stringValue(event.sessionId) ?? null;
+			if (type === undefined) return undefined;
+			eventCount += 1;
+
+			// Mirror copies of child-session events on the root stream: register the
+			// child id and drop the copy so tools and usage are never counted twice.
+			if (payload?.source === "subagent") {
+				const mirroredChild = stringValue(payload.childSessionId);
+				if (mirroredChild !== undefined) {
+					childSessionIds.add(mirroredChild);
+					lastChildSessionId = mirroredChild;
+				}
+				return undefined;
+			}
+
+			switch (type) {
+				case "session.updated":
+					return handleSessionUpdated(payload ?? {}, sessionId) ?? enforceUsageBudget();
+				case "tool.updated":
+					return (payload ? handleToolUpdated(payload, sessionId) : undefined) ?? enforceUsageBudget();
+				case "turn.started":
+					return handleTurnStarted(payload ?? {}, sessionId) ?? enforceUsageBudget();
+				case "model.streaming":
+					return (payload ? handleModelStreaming(payload, sessionId) : undefined) ?? enforceUsageBudget();
+				case "turn.completed":
+					return handleTurnCompleted(payload ?? {}, sessionId) ?? enforceUsageBudget();
+				case "turn.failed":
+					return handleTurnFailed(payload ?? {}) ?? enforceUsageBudget();
+				case "result":
+					return handleTopLevelResult(event) ?? enforceUsageBudget();
+				default:
+					return enforceUsageBudget();
+			}
+		},
+
+		handleStderrChunk(chunk) {
+			if (!STDERR_QUOTA_PATTERN.test(chunk)) return undefined;
+			markQuotaExhausted(chunk);
+			return progress("failed", `quota exhausted (1308)${quotaInfo?.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}`);
+		},
+
+		recordSkippedOversized(byteLength) {
+			skippedOversizedLines += 1;
+			return progress("tool", `skipped oversized event line (${byteLength} bytes, ${skippedOversizedLines} skipped)`);
+		},
+
+		getImmediateAbortTerminal() {
+			return abortTerminal;
+		},
+
+		finish() {
+			if (abortTerminal) {
+				return { ...abortTerminal, externalSessionId: strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined), rootSessionId: rootSessionId ?? undefined, usage: this.getUsage(), ...(quotaInfo?.resetAt !== undefined ? { quotaResetAt: quotaInfo.resetAt } : {}) };
+			}
+			if (plainFailTerminal) {
+				return { ...plainFailTerminal, externalSessionId: strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined), rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+			}
+
+			const externalSessionId = strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined);
+
+			if (strategy === "driver") {
+				if (childResultType !== null && childResultType !== "success") {
+					const detail = childReport?.trim() ? childReport.trim() : `child turn ended with resultType ${childResultType}`;
+					return { state: "failed", error: `ZCode child worker failed: ${detail}`, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+				}
+				if (childAgentEndStatus === "failed") {
+					return { state: "failed", error: "ZCode child worker reported failure.", externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+				}
+				if (rootAgentResult && rootAgentResult.success === false) {
+					const detail = textOf(rootAgentResult.content).trim();
+					return { state: "failed", error: `ZCode launcher Agent call failed${detail ? `: ${detail}` : "."}`, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+				}
+
+				const fromChild = childReport?.trim();
+				if (fromChild) return { state: "completed", output: fromChild, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+
+				const fromRootAgent = textOf(rootAgentResult?.content).trim();
+				if (fromRootAgent) return { state: "completed", output: fromRootAgent, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+
+				const fromFinal = finalResult?.response?.trim();
+				if (fromFinal && !LAUNCHER_DONE_PATTERN.test(fromFinal)) return { state: "completed", output: fromFinal, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+
+				return { state: "failed", error: "ZCode launcher completed without a child report.", externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+			}
+
+			// direct mode: fail closed when neither channel produced a report.
+			const report = finalResult?.response?.trim() || directReport?.trim() || "";
+			if (!report || LAUNCHER_DONE_PATTERN.test(report)) return undefined;
+			return { state: "completed", output: report, externalSessionId, rootSessionId: rootSessionId ?? undefined, usage: this.getUsage() };
+		},
+
+		getUsage() {
+			const root = { ...rootUsage };
+			const child = { ...childUsage };
+			if (liveWorkerUsage) {
+				child.modelRequestCount += liveWorkerUsage.modelRequestCount;
+				child.inputTokens += liveWorkerUsage.inputTokens;
+				child.outputTokens += liveWorkerUsage.outputTokens;
+				child.totalTokens += liveWorkerUsage.totalTokens;
+				child.cacheReadTokens += liveWorkerUsage.cacheReadTokens;
+				child.cacheWriteTokens += liveWorkerUsage.cacheWriteTokens;
+				child.reasoningTokens += liveWorkerUsage.reasoningTokens;
+			}
+			return { root, child, total: sumBuckets(root, child) };
+		},
+
+		getExternalSessionId() {
+			return strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined);
+		},
+	};
+}
