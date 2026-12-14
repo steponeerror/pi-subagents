@@ -7,6 +7,7 @@ import { normalizeSkillInput, resolveSkillsWithFallback } from "../agents/skills
 import { inheritsParentModel, resolveEffectiveSubagentModel, resolveModelOrigin, resolveModelSelection, type AvailableModelInfo, type KnownProviders, type ParentModel } from "../runs/shared/model-resolution.ts";
 import { resolveModelScopesForAgent } from "../runs/shared/model-scope.ts";
 import { assertClaudeCodeModelScope, isClaudeCodeAdapterId, resolveClaudeCodeOverride } from "../runs/shared/claude-code-adapter.ts";
+import { assertZCodeModelScope, isZCodeAdapterId, resolveZCodeOverride } from "../runs/shared/zcode-adapter.ts";
 import { applyThinkingSuffix, resolvePiLaunchToolPlan, type PiLaunchToolPlan } from "../runs/shared/child-tool-plan.ts";
 import { buildEffectiveSystemPrompt } from "../runs/shared/effective-system-prompt.ts";
 import { normalizeSingleOutputOverride, resolveSingleOutputPath } from "../runs/shared/single-output.ts";
@@ -444,6 +445,27 @@ export async function resolveSubagentLaunchContract(input: SubagentLaunchContrac
 				runId,
 			});
 			assertClaudeCodeModelScope({ scopes: modelScopes, model: override?.model, agent: agent.name, runId });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			const code = claudeCodeFailureCode(message);
+			diagnostics.push({ code, severity: "error", message });
+			return { ok: false, code, message, diagnostics };
+		}
+	}
+	// The ZCode adapters accept a model and a level that never become a Pi child
+	// model; validate runs the same two checks the launch runs (the failure
+	// messages come from the same shared checks, so the codes classify alike).
+	if (agent.runner?.type === "external-cli" && isZCodeAdapterId(agent.runner.adapter)) {
+		try {
+			const override = resolveZCodeOverride({
+				model: typeof input.model === "string" ? input.model : undefined,
+				agent,
+				thinking: typeof effectiveThinkingConfig === "string" ? effectiveThinkingConfig : undefined,
+				thinkingCeiling: intersectThinkingCeilings(discovered.maxThinking, input.thinkingCeiling, input.inheritedThinkingCeiling),
+				agentName: agent.name,
+				runId,
+			});
+			assertZCodeModelScope({ scopes: modelScopes, model: override?.model, agent: agent.name, runId });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			const code = claudeCodeFailureCode(message);

@@ -58,7 +58,8 @@ export interface ZCodeEventTranslator {
 	/** Inspect a stderr chunk for the ProviderBusinessError: [1308] quota failure. */
 	handleStderrChunk(chunk: string): ExternalCliParserProgress | undefined;
 	/** Record that an oversized non-terminal line was skipped; returns gentle progress. */
-	recordSkippedOversized(byteLength: number): ExternalCliParserProgress;
+	/** Close a tool whose updated line was skipped for size, with a placeholder result. */
+	endSkippedOversizedTool(toolCallId: string, byteLength: number): ExternalCliParserProgress;
 	/** When a non-retryable 1308 or a turn.failed hit, return the aborting terminal immediately, otherwise undefined. */
 	getImmediateAbortTerminal(): (ExternalCliParserTerminal & { preservePreflightCache?: boolean; quotaResetAt?: string }) | undefined;
 	/** EOF settlement: the final report or failure terminal (with externalSessionId and merged usage). */
@@ -79,7 +80,10 @@ const MAX_SUMMARY_CHARS = 160;
 /** The launcher replies with exactly this token after handing back; never treat it as the report. */
 const LAUNCHER_DONE_PATTERN = /^\s*DONE[\s.!]*$/;
 const QUOTA_RESET_PATTERN = /将在 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) 重置/;
-const STDERR_QUOTA_PATTERN = /^ProviderBusinessError:\s*\[1308\]/m;
+// No line anchor: the runner feeds stderr in chunks, so the marker may straddle
+// two chunks and the translator keeps a rolling tail to reassemble it.
+const STDERR_QUOTA_PATTERN = /ProviderBusinessError:\s*\[1308\]/;
+const STDERR_TAIL_BYTES = 256;
 
 type ToolInputsEntry = { name: string; input: Record<string, unknown> | undefined; summary: string };
 type InFlightEntry = { name: string; summary: string; startedAt: number };
@@ -268,6 +272,7 @@ export function createZCodeEventTranslator(input: {
 
 	const extractResetAt = (text: string): string | undefined => QUOTA_RESET_PATTERN.exec(text)?.[1];
 
+	let stderrTail = "";
 	const markQuotaExhausted = (messageSource: string): void => {
 		if (abortTerminal) return;
 		const resetAt = extractResetAt(messageSource);
@@ -366,7 +371,7 @@ export function createZCodeEventTranslator(input: {
 			const started = inFlightTools.get(toolCallId) ?? { name: toolName, summary: entry?.summary ?? "", startedAt: now() };
 			inFlightTools.delete(toolCallId);
 			lastToolProgressAt.delete(toolCallId);
-			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: failed } as ChildEvent);
+			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: failed });
 			const message = {
 				role: "toolResult",
 				toolCallId,
@@ -407,7 +412,14 @@ export function createZCodeEventTranslator(input: {
 		}
 
 		const sessionKind = classify(sessionId);
-		const modelSelection = record(payload.modelSelection);
+		let modelSelection = record(payload.modelSelection);
+		if (!modelSelection && (stringValue(payload.modelId) !== undefined || stringValue(payload.providerId) !== undefined)) {
+			// Direct streams carry the model as flat payload fields, not a selection object.
+			modelSelection = {
+				...(stringValue(payload.providerId) !== undefined ? { providerId: payload.providerId } : {}),
+				...(stringValue(payload.modelId) !== undefined ? { modelId: payload.modelId } : {}),
+			};
+		}
 		if (modelSelection && isWorkSession(sessionKind)) {
 			const options = record(modelSelection.options);
 			observedModel = stringValue(modelSelection.modelId) ?? observedModel;
@@ -499,6 +511,14 @@ export function createZCodeEventTranslator(input: {
 	const handleTurnStarted = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
 		const sessionKind = classify(sessionId);
 		if (!isWorkSession(sessionKind)) return undefined;
+		// Direct streams announce the launch model on turn.started.intent.modelSelection;
+		// seed the observation so assistant messages and the first attempt carry it.
+		const intent = record(payload.intent);
+		const intentSelection = record(intent?.modelSelection);
+		if (intentSelection) {
+			observedModel = stringValue(intentSelection.modelId) ?? observedModel;
+			observedThinking = stringValue(intentSelection.options && record(intentSelection.options)?.reasoningLevel) ?? observedThinking;
+		}
 		workRequests += 1;
 		if (inFlightTools.size === 0) {
 			const label = strategy === "driver" ? "[worker] " : "";
@@ -585,14 +605,33 @@ export function createZCodeEventTranslator(input: {
 		},
 
 		handleStderrChunk(chunk) {
-			if (!STDERR_QUOTA_PATTERN.test(chunk)) return undefined;
-			markQuotaExhausted(chunk);
+			// Reassemble with the previous tail: "ProviderBusinessError:" and "[1308]"
+			// can land in different chunks.
+			const combined = stderrTail + chunk;
+			stderrTail = combined.slice(-STDERR_TAIL_BYTES);
+			if (!STDERR_QUOTA_PATTERN.test(combined)) return undefined;
+			markQuotaExhausted(combined);
 			return progress("failed", `quota exhausted (1308)${quotaInfo?.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}`);
 		},
 
-		recordSkippedOversized(byteLength) {
+		endSkippedOversizedTool(toolCallId, byteLength) {
 			skippedOversizedLines += 1;
-			return progress("tool", `skipped oversized event line (${byteLength} bytes, ${skippedOversizedLines} skipped)`);
+			const entry = toolInputs.get(toolCallId) ?? inFlightTools.get(toolCallId);
+			const toolName = entry?.name ?? "unknown";
+			const started = inFlightTools.get(toolCallId) ?? { name: toolName, summary: entry?.summary ?? "", startedAt: now() };
+			inFlightTools.delete(toolCallId);
+			lastToolProgressAt.delete(toolCallId);
+			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: true });
+			const message = {
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				isError: true,
+				content: [{ type: "text", text: `oversized line skipped (${byteLength} bytes)` }],
+				timestamp: now(),
+			} as ChildMessage;
+			childEvent({ type: "message_end", message });
+			return progress("tool", `← ${toolName}: oversized line skipped (${byteLength} bytes, ${skippedOversizedLines} skipped)`);
 		},
 
 		getImmediateAbortTerminal() {

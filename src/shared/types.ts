@@ -1782,7 +1782,7 @@ export type AgentRunnerConfig =
 	| { type: "pi" }
 	| {
 		type: "external-cli";
-		adapter?: "codex-exec" | "codex-exec-writer" | "claude-code" | "claude-code-writer" | "cursor-agent" | "cursor-agent-writer";
+		adapter?: "codex-exec" | "codex-exec-writer" | "claude-code" | "claude-code-writer" | "cursor-agent" | "cursor-agent-writer" | "zcode" | "zcode-writer";
 		command: string;
 		args?: string[];
 		promptDelivery?: "stdin";
@@ -1880,7 +1880,7 @@ export interface ExternalCliCapabilities {
 }
 
 export interface ExternalCliReceiptMetadata {
-	adapter: { id: "external-cli" | "codex-exec" | "codex-exec-writer" | "claude-code" | "claude-code-writer" | "cursor-agent" | "cursor-agent-writer" | "grok-build"; version: 1; executionMode: "one-shot-stdin" | "one-shot-prompt-file" };
+	adapter: { id: "external-cli" | "codex-exec" | "codex-exec-writer" | "claude-code" | "claude-code-writer" | "cursor-agent" | "cursor-agent-writer" | "zcode" | "zcode-writer" | "grok-build"; version: 1; executionMode: "one-shot-stdin" | "one-shot-prompt-file" };
 	capabilities: ExternalCliCapabilities;
 	machine?: ExternalCliMachineStatus;
 	safety?: ExternalCliProfileSafety;
@@ -1899,7 +1899,9 @@ export type ExternalCliProfileSafety =
 	| { access: "read-only"; authentication: "existing-cli-required"; permissionMode: "plan"; tools: "none"; mcp: "empty-strict"; settingSources: "user"; userSettingsTrust: "required"; sessionPersistence: false }
 	| { access: "workspace-write"; authentication: "existing-cli-required"; permissionMode: "acceptEdits"; tools: "Read,Write,Edit,Glob,Grep"; mcp: "empty-strict"; settingSources: "user"; userSettingsTrust: "required"; sessionPersistence: false }
 	| { access: "read-only"; authentication: "cursor-api-key-or-existing-login"; mode: "ask"; sandbox: "enabled"; workspaceTrust: "existing-required"; sessionReuse: false }
-	| { access: "workspace-write"; authentication: "cursor-api-key-or-existing-login"; mode: "print"; sandbox: "enabled"; workspaceTrust: "existing-required"; sessionReuse: false };
+	| { access: "workspace-write"; authentication: "cursor-api-key-or-existing-login"; mode: "print"; sandbox: "enabled"; workspaceTrust: "existing-required"; sessionReuse: false }
+	| { access: "read-only"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: false; disallowedTools: "Write,Edit,Bash"; ephemeralWorkerProfile: true }
+	| { access: "workspace-write"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: false; disallowedTools: ""; ephemeralWorkerProfile: true };
 
 export interface ExternalCliSafetySource {
 	measured: false;
@@ -1970,6 +1972,10 @@ export interface ExternalProcessStatus {
 	stderrBytes?: number;
 	stdoutTruncated?: boolean;
 	stderrTruncated?: boolean;
+	/** The external CLI's own session identity, when the parser recovered one (manual resume evidence). */
+	externalSessionId?: string;
+	/** Provider quota reset time for a 1308-style terminal. */
+	quotaResetAt?: string;
 	machine?: ExternalCliMachineStatus;
 }
 
@@ -2145,6 +2151,8 @@ export interface AsyncStatus {
 		processTerminal?: ProcessTerminal;
 		capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 		capabilityAudit?: SubagentCapabilityAudit;
+		/** ZCode adapter's own root/child/total usage buckets (zcode runs only). */
+		zcodeUsage?: import("../runs/shared/zcode-event-translator.ts").ZCodeUsageSummary;
 	}>;
 	sessionDir?: string;
 	outputFile?: string;

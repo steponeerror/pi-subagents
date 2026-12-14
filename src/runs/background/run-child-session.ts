@@ -64,6 +64,8 @@ export interface ChildEvent {
 	toolCallId?: string;
 	args?: Record<string, unknown>;
 	willRetry?: unknown;
+	/** Tool result events: whether the tool reported a failure (external adapters set this). */
+	isError?: boolean;
 }
 
 export interface SteerDelivery {

@@ -31,6 +31,8 @@ export const CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS = [
 	"claude-code-writer",
 	"cursor-agent",
 	"cursor-agent-writer",
+	"zcode",
+	"zcode-writer",
 ] as const;
 export type CodeOwnedExternalCliAdapterId = typeof CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS[number];
 
@@ -45,6 +47,7 @@ const RESERVED_READ_ONLY_ADAPTERS = [
 	{ name: "claude-code", writer: "claude-code-writer", access: "file-write" },
 	{ name: "codex-exec", writer: "codex-exec-writer", access: "workspace-write" },
 	{ name: "cursor-agent", writer: "cursor-agent-writer", access: "workspace-write" },
+	{ name: "zcode", writer: "zcode-writer", access: "workspace-write" },
 ] as const;
 
 export function validateCodeOwnedProfileRunner(
@@ -73,6 +76,8 @@ export const EXTERNAL_CLI_ADAPTER_SAFETY = {
 	"claude-code-writer": { access: "workspace-write", authentication: "existing-cli-required", permissionMode: "acceptEdits", tools: "Read,Write,Edit,Glob,Grep", mcp: "empty-strict", settingSources: "user", userSettingsTrust: "required", sessionPersistence: false },
 	"cursor-agent": { access: "read-only", authentication: "cursor-api-key-or-existing-login", mode: "ask", sandbox: "enabled", workspaceTrust: "existing-required", sessionReuse: false },
 	"cursor-agent-writer": { access: "workspace-write", authentication: "cursor-api-key-or-existing-login", mode: "print", sandbox: "enabled", workspaceTrust: "existing-required", sessionReuse: false },
+	"zcode": { access: "read-only", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: false, disallowedTools: "Write,Edit,Bash", ephemeralWorkerProfile: true },
+	"zcode-writer": { access: "workspace-write", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: false, disallowedTools: "", ephemeralWorkerProfile: true },
 } as const satisfies Record<CodeOwnedExternalCliAdapterId, Record<string, string | boolean>>;
 
 export function parseExternalCliCapabilityNarrowing(value: unknown, label: string): ExternalCliCapabilityNarrowing | undefined {
@@ -96,14 +101,18 @@ export function resolveExternalCliRunnerStatus(input: {
 	machine?: HerdrMachineReference;
 }): ExternalCliRunnerStatus {
 	const cursor = input.adapter === "cursor-agent" || input.adapter === "cursor-agent-writer";
+	// The ZCode prompt travels as argv (--prompt) or a --attach file, never as the
+	// runner's stdin, so its profile matches the prompt-file adapters.
+	const zcode = input.adapter === "zcode" || input.adapter === "zcode-writer";
+	const promptFile = cursor || zcode;
 	const profileSafety = input.adapter ? EXTERNAL_CLI_ADAPTER_SAFETY[input.adapter] : undefined;
-	const unsupported = cursor ? PROMPT_FILE_UNSUPPORTED : UNSUPPORTED;
+	const unsupported = promptFile ? PROMPT_FILE_UNSUPPORTED : UNSUPPORTED;
 	return {
 		type: "external-cli",
 		command: input.command,
 		args: input.args ?? [],
-		promptDelivery: cursor ? "prompt-file" : input.promptDelivery ?? "stdin",
-		adapter: { id: input.adapter ?? "external-cli", version: 1, executionMode: cursor ? "one-shot-prompt-file" : "one-shot-stdin" },
+		promptDelivery: promptFile ? "prompt-file" : input.promptDelivery ?? "stdin",
+		adapter: { id: input.adapter ?? "external-cli", version: 1, executionMode: promptFile ? "one-shot-prompt-file" : "one-shot-stdin" },
 		...(profileSafety ? {
 			safety: { ...profileSafety },
 			// A Herdr saved machine launches the remote adapter binary, never runner.command.

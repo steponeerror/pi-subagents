@@ -44,7 +44,11 @@ function foldBlock(block: string): string {
  */
 export function parseFrontmatterList(raw: string | undefined): string[] | undefined {
 	if (raw === undefined) return undefined;
-	return raw
+	// YAML flow form: `[a, b]` is the same list as `a, b`. Only the exact surrounding
+	// brackets are stripped, so a block or comma list never loses a real bracket.
+	const flow = raw.trim();
+	const inner = /^\[.*\]$/.test(flow) ? flow.slice(1, -1) : flow;
+	return inner
 		.split("\n")
 		.flatMap((line) => {
 			const value = line.trim();

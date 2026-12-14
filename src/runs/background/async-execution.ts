@@ -16,6 +16,7 @@ import { formatHerdrMachineRunnerUnsupported, PLACED_RESTORE_UNSUPPORTED, resolv
 import { REX_LOCAL_MACHINE } from "../shared/rex-machine.ts";
 import { applyThinkingSuffix, projectLaunchResolvedChildExtensions, resolvePiLaunchToolPlan } from "../shared/child-tool-plan.ts";
 import { assertClaudeCodeModelScope, isClaudeCodeAdapterId, resolveClaudeCodeOverride, type ClaudeCodeOverride } from "../shared/claude-code-adapter.ts";
+import { assertZCodeModelScope, isZCodeAdapterId, resolveZCodeOverride, type ZCodeOverride } from "../shared/zcode-adapter.ts";
 import { injectSingleOutputInstruction, normalizeSingleOutputOverride, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
 import { applyWatchdogLaunchRules, sendRuleViolationWarning } from "../../watchdog/rules.ts";
 import { buildChainInstructions, getStepAgents, isDynamicParallelStep, isParallelStep, resolveExistingReadInstructionPaths, resolveExistingReadPaths, writeInitialProgressFile, type ChainStep, type SequentialStep, type StepOverrides } from "../../shared/settings.ts";
@@ -405,6 +406,8 @@ export interface AsyncRunnerStepBuildParams {
 	fast?: boolean;
 	toolBudget?: ResolvedToolBudget;
 	configToolBudget?: ResolvedToolBudget;
+	/** Run-level usage budget; its token limits reach the ZCode adapter's own guard. */
+	usageBudget?: UsageBudgetConfig;
 	/** Optional per-call hard toolTimeoutMs override from the subagent invocation. */
 	callToolTimeoutMs?: number;
 	/** Global config.toolTimeoutMs (third precedence, after agent frontmatter). */
@@ -1148,12 +1151,14 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 		// A code-owned Claude Code adapter owns its argv, but it does accept an explicit
 		// model/thinking request; those become --model/--effort on the launch below.
 		const claudeCodeAdapter = a.runner?.type === "external-cli" && isClaudeCodeAdapterId(a.runner.adapter);
+		const zcodeAdapter = a.runner?.type === "external-cli" && isZCodeAdapterId(a.runner.adapter);
 		if (externalRunner) {
 			const unsupported: string[] = [];
-			if (s.model !== undefined && !claudeCodeAdapter) unsupported.push("model override");
+			if (s.model !== undefined && !claudeCodeAdapter && !zcodeAdapter) unsupported.push("model override");
 			if (effectiveBehavior.outputSchema !== undefined) unsupported.push("structured output");
 			if (s.acceptance !== undefined || params.agentContract !== undefined || s.agentContract !== undefined) unsupported.push("acceptance/agent contract");
-			if (s.toolBudget !== undefined || params.toolBudget !== undefined || a.toolBudget !== undefined || params.configToolBudget !== undefined) unsupported.push("tool budget");
+			// The ZCode adapter rejects a tool budget at launch resolution with its own message.
+			if ((s.toolBudget !== undefined || params.toolBudget !== undefined || a.toolBudget !== undefined || params.configToolBudget !== undefined) && !zcodeAdapter) unsupported.push("tool budget");
 			if ((s.fast ?? params.fast ?? a.fast) === true) unsupported.push("fast mode");
 			if (params.contextForAgent?.(s.agent) === "fork") unsupported.push("fork context");
 			if (unsupported.length > 0) throw new AsyncStartValidationError(`Agent '${a.name}' uses runner.type='${externalRunnerType}' and does not support: ${unsupported.join(", ")}.`);
@@ -1224,6 +1229,22 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			{ scope: modelScopes, source: modelOrigin === "explicit" ? "explicit" : "inherited", knownProviders: ctx.knownProviders },
 		);
 		const thinkingOverride = flatIndex === undefined ? undefined : thinkingOverridesByFlatIndex?.[flatIndex];
+		let zcodeOverride: ZCodeOverride | undefined;
+		if (zcodeAdapter) {
+			try {
+				zcodeOverride = resolveZCodeOverride({
+					model: typeof s.model === "string" ? s.model : undefined,
+					agent: a,
+					thinking: resolveClaudeCodeThinking(thinkingOverride, a.thinking),
+					thinkingCeiling: intersectThinkingCeilings(params.thinkingCeiling, a.maxThinking, ctx.childRuntime?.thinkingCeiling),
+					agentName: a.name,
+					runId: id,
+				});
+				assertZCodeModelScope({ scopes: modelScopes, model: zcodeOverride?.model, agent: a.name, runId: id });
+			} catch (error) {
+				throw new AsyncStartValidationError(error instanceof Error ? error.message : String(error));
+			}
+		}
 		let claudeCodeOverride: ClaudeCodeOverride | undefined;
 		if (claudeCodeAdapter) {
 			try {
@@ -1314,6 +1335,9 @@ export function buildAsyncRunnerSteps(id: string, params: AsyncRunnerStepBuildPa
 			task,
 			...(a.runner ? { runner: a.runner } : {}),
 			...(claudeCodeOverride ? { claudeCodeOverrideArgs: claudeCodeOverride.args } : {}),
+			...(zcodeOverride ? { zcodeOverride } : {}),
+			...(zcodeAdapter && resolvedToolBudget.budget ? { toolBudget: resolvedToolBudget.budget } : {}),
+			...(zcodeAdapter && params.usageBudget?.tokens ? { zcodeUsageBudget: { tokens: params.usageBudget.tokens } } : {}),
 			...(machine ? { machine } : {}),
 			...(machineEnv ? { machineEnv } : {}),
 			...(params.contextForAgent ? { context: params.contextForAgent(s.agent) } : {}),
@@ -1602,6 +1626,7 @@ export function executeAsyncChain(
 		fast: params.fast,
 		toolBudget: params.toolBudget,
 		configToolBudget: params.configToolBudget,
+		...(params.usageBudget ? { usageBudget: params.usageBudget } : {}),
 		callToolTimeoutMs: params.callToolTimeoutMs,
 		configToolTimeoutMs: params.configToolTimeoutMs,
 		toolTimeoutMsEnv: params.toolTimeoutMsEnv ?? toolTimeoutFromEnv(),
@@ -1922,14 +1947,16 @@ export function executeAsyncSingle(
 	// See the chain path: the Claude Code adapter accepts an explicit model/thinking
 	// request even though no other external runner does.
 	const claudeCodeAdapter = agentConfig.runner?.type === "external-cli" && isClaudeCodeAdapterId(agentConfig.runner.adapter);
+	const zcodeAdapter = agentConfig.runner?.type === "external-cli" && isZCodeAdapterId(agentConfig.runner.adapter);
 	if (externalRunner) {
 		const unsupported: string[] = [];
-		if (params.modelOverride !== undefined && !claudeCodeAdapter) unsupported.push("model override");
+		if (params.modelOverride !== undefined && !claudeCodeAdapter && !zcodeAdapter) unsupported.push("model override");
 		if ((params.fast ?? agentConfig.fast) === true) unsupported.push("fast mode");
-		if (params.thinkingOverride !== undefined && !claudeCodeAdapter) unsupported.push("thinking override");
+		if (params.thinkingOverride !== undefined && !claudeCodeAdapter && !zcodeAdapter) unsupported.push("thinking override");
 		if (params.structuredOutputSchema !== undefined) unsupported.push("structured output");
 		if (params.acceptance !== undefined || params.agentContract !== undefined) unsupported.push("acceptance/agent contract");
-		if (params.toolBudget !== undefined || agentConfig.toolBudget !== undefined || params.configToolBudget !== undefined) unsupported.push("tool budget");
+		// The ZCode adapter rejects a tool budget at launch resolution with its own message.
+		if ((params.toolBudget !== undefined || agentConfig.toolBudget !== undefined || params.configToolBudget !== undefined) && !zcodeAdapter) unsupported.push("tool budget");
 		if (params.context === "fork") unsupported.push("fork context");
 		if ((params.skills?.length ?? 0) > 0) unsupported.push("skills");
 		if (permissionRules) unsupported.push("native Pi child permissions");
@@ -2060,6 +2087,22 @@ export function executeAsyncSingle(
 			);
 	} catch (error) {
 		return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
+	}
+	let singleZCodeOverride: ZCodeOverride | undefined;
+	if (zcodeAdapter) {
+		try {
+			singleZCodeOverride = resolveZCodeOverride({
+				model: typeof params.modelOverride === "string" ? params.modelOverride : undefined,
+				agent: agentConfig,
+				thinking: resolveClaudeCodeThinking(params.thinkingOverride, agentConfig.thinking),
+				thinkingCeiling: intersectThinkingCeilings(params.thinkingCeiling, agentConfig.maxThinking, ctx.childRuntime?.thinkingCeiling),
+				agentName: agentConfig.name,
+				runId: id,
+			});
+			assertZCodeModelScope({ scopes: modelScopes, model: singleZCodeOverride?.model, agent: agentConfig.name, runId: id });
+		} catch (error) {
+			return formatAsyncStartError("single", error instanceof Error ? error.message : String(error));
+		}
 	}
 	let singleClaudeCodeOverride: ClaudeCodeOverride | undefined;
 	if (claudeCodeAdapter) {
@@ -2272,6 +2315,8 @@ export function executeAsyncSingle(
 						...(params.label ? { label: params.label } : {}),
 						...(agentConfig.runner ? { runner: agentConfig.runner } : {}),
 						...(singleClaudeCodeOverride ? { claudeCodeOverrideArgs: singleClaudeCodeOverride.args } : {}),
+						...(singleZCodeOverride ? { zcodeOverride: singleZCodeOverride } : {}),
+						...(zcodeAdapter && params.usageBudget?.tokens ? { zcodeUsageBudget: { tokens: params.usageBudget.tokens } } : {}),
 						...(machine ? { machine } : {}),
 						...(!externalRunner && machine && params.reads !== undefined ? { remoteReads: params.reads } : {}),
 						...(machineEnv ? { machineEnv } : {}),

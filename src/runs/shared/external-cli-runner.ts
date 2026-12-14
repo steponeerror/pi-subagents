@@ -22,6 +22,8 @@ const MAX_ERROR_TAIL_BYTES = 64 * 1024;
 const MAX_RAW_LOG_BYTES = 8 * 1024 * 1024;
 const MAX_PARSER_LINE_BYTES = 256 * 1024;
 const MAX_PARSER_STREAM_BYTES = 32 * 1024 * 1024;
+/** Total stdout budget including lines the parser drops before parsing (ephemeral delta lines). */
+const MAX_PARSER_WIRE_BYTES = 256 * 1024 * 1024;
 const MAX_PARSER_OUTPUT_BYTES = 1024 * 1024;
 const MAX_OVERSIZED_LINE_PREFIX_BYTES = 512;
 // A skipped line keeps only its prefix in memory, and the stream limit still bounds the run.
@@ -43,6 +45,12 @@ export interface ExternalCliParserTerminal {
 	state: "completed" | "failed";
 	output?: string;
 	error?: string;
+	/** Persisted on ExternalProcessStatus for later manual resume (D1=B). */
+	externalSessionId?: string;
+	/** A quota-style terminal must not invalidate the cached preflight probe. */
+	preservePreflightCache?: boolean;
+	/** Provider-side quota reset time, persisted on ExternalProcessStatus. */
+	quotaResetAt?: string;
 }
 
 export interface ExternalCliParser {
@@ -50,6 +58,14 @@ export interface ExternalCliParser {
 	/** Inspect only a bounded prefix when a non-terminal event exceeds the normal line cap. */
 	skipOversizedLine?(prefix: string, byteLength: number): ExternalCliParserProgress | undefined;
 	finish(): ExternalCliParserTerminal | undefined;
+	/** True when a line is a streaming delta: dropped before parsing, not logged, and counted against the wire cap only. */
+	isEphemeralDeltaLine?(prefix: string): boolean;
+	/** When defined, the stdout log keeps only lines this returns true for. */
+	shouldLogLine?(line: string): boolean;
+	/** Inspect a stderr chunk (the adapter keeps its own rolling tail across chunks). */
+	parseStderr?(chunk: string): ExternalCliParserProgress | undefined;
+	/** A non-retryable failure observed mid-stream: the runner kills the process tree immediately. */
+	getImmediateAbortTerminal?(): ExternalCliParserTerminal | undefined;
 }
 
 export function parseExternalCliJsonlEvent(line: string, label: string, maxTypeLength: number): Record<string, unknown> {
@@ -170,6 +186,10 @@ export function runExternalCli(input: {
 	finalOutputPath?: string;
 	promptFilePath?: string;
 	temporaryDirectories?: readonly string[];
+	/** Single files (not directories) the adapter created and wants removed when the run settles. */
+	temporaryFiles?: readonly string[];
+	/** Every temporaryDirectories entry is adapter scratch: remove it after the run even if it pre-existed. */
+	temporaryDirectoriesOwned?: boolean;
 	limits?: StreamLimits;
 	registerTimeout?: (stop: (() => void) | undefined) => void;
 	registerStop?: (stop: (() => void) | undefined) => void;
@@ -198,16 +218,31 @@ export function runExternalCli(input: {
 		const createdDirectories: string[] = [];
 		let promptFileCreated = false;
 		const cleanupTemporaryPaths = () => {
+			// The prompt file is only removed when this runner created it: a refused
+			// open (EEXIST on a stale path) must leave the existing content untouched.
 			if (input.promptFilePath && promptFileCreated) fs.rmSync(input.promptFilePath, { force: true });
-			for (const directory of createdDirectories.reverse()) fs.rmSync(directory, { recursive: true, force: true });
+			for (const file of input.temporaryFiles ?? []) {
+				if (file === input.promptFilePath) continue;
+				fs.rmSync(file, { force: true });
+			}
+			// Adapter scratch directories (temporaryDirectoriesOwned) are removed
+			// outright; otherwise a directory that already existed stays untouched
+			// (it may hold an operator's files) and only the ones this runner
+			// created are removed.
+			for (const directory of input.temporaryDirectories ?? []) {
+				if (input.temporaryDirectoriesOwned || createdDirectories.includes(directory)) fs.rmSync(directory, { recursive: true, force: true });
+			}
 		};
 		const env = externalEnvironment(input.environment?.allowlist, input.environment?.values);
 		let preflight: ExternalCliPreflightResult | undefined;
 		let launch: ExternalCliSpawn;
 		try {
 			for (const directory of input.temporaryDirectories ?? []) {
-				fs.mkdirSync(directory, { mode: 0o700 });
-				createdDirectories.push(directory);
+				// An adapter may create the directory itself while resolving the launch (the
+				// ZCode provider-config file is written before the runner starts).
+				const existedBefore = fs.existsSync(directory);
+				fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+				if (!existedBefore) createdDirectories.push(directory);
 			}
 			if (input.promptFilePath) {
 				const promptDescriptor = fs.openSync(input.promptFilePath, "wx", 0o600);
@@ -235,10 +270,13 @@ export function runExternalCli(input: {
 		const stderrTail = createByteTail(MAX_ERROR_TAIL_BYTES);
 		const stdoutLog = { bytes: 0, total: 0 };
 		const stderrLog = { bytes: 0, total: 0 };
+		let wireBytes = 0;
 		let parserBytes = 0;
 		let pendingLine = Buffer.alloc(0);
 		let pendingLineBytes = 0;
 		let pendingLineOversizedAccepted = false;
+		/** The current line is a streaming delta: dropped before parsing and not counted against the structured cap. */
+		let pendingLineEphemeral = false;
 		let parserError: Error | undefined;
 		let parserTerminal: ExternalCliParserTerminal | undefined;
 		let latestProgress: ExternalCliParserProgress | undefined;
@@ -291,6 +329,14 @@ export function runExternalCli(input: {
 			if (input.preflight) invalidateExternalCliPreflight(input.command, input.preflight, "parser");
 			if (processTree && processPid !== undefined) termination = terminateExternalProcessTree(processPid, processTree);
 		};
+		/** A non-retryable terminal observed mid-stream kills the process tree right away. */
+		const abortFromParser = () => {
+			if (parserTerminal || parserError || !input.parser) return;
+			const terminal = input.parser.getImmediateAbortTerminal?.();
+			if (!terminal) return;
+			parserTerminal = terminal;
+			if (processTree && processPid !== undefined && !settled) termination = terminateExternalProcessTree(processPid, processTree);
+		};
 		const parseLine = (line: Buffer, byteLength = line.length): boolean => {
 			if (!input.parser || parserError) return false;
 			if (byteLength > limits.parserLineBytes) {
@@ -304,13 +350,28 @@ export function runExternalCli(input: {
 			try {
 				const progress = input.parser.parseLine(line.toString("utf-8"));
 				if (progress) reportProgress(progress);
+				abortFromParser();
 			} catch (error) { failParser(error); }
 			return false;
 		};
 		const appendPendingLine = (chunk: Buffer) => {
+			if (pendingLineEphemeral) return;
+			const firstPiece = pendingLineBytes === 0;
 			pendingLineBytes += chunk.length;
+			if (firstPiece && input.parser?.isEphemeralDeltaLine
+				&& input.parser.isEphemeralDeltaLine(chunk.subarray(0, Math.min(MAX_OVERSIZED_LINE_PREFIX_BYTES, chunk.length)).toString("utf-8"))) {
+				// Counted against the wire cap only: never parsed, never logged, never
+				// charged to the structured 32 MiB stream budget.
+				pendingLineEphemeral = true;
+				return;
+			}
 			if (pendingLineOversizedAccepted) {
 				if (pendingLineBytes > MAX_SKIPPABLE_LINE_BYTES) failParser(new Error("External CLI parser line exceeded its byte limit."));
+				return;
+			}
+			parserBytes += chunk.length;
+			if (parserBytes > limits.parserStreamBytes) {
+				failParser(new Error("External CLI parser stream exceeded its byte limit."));
 				return;
 			}
 			if (pendingLineBytes <= limits.parserLineBytes) {
@@ -327,18 +388,16 @@ export function runExternalCli(input: {
 			pendingLineOversizedAccepted = parseLine(pendingLine, pendingLineBytes);
 		};
 		const finishPendingLine = () => {
-			if (!pendingLineOversizedAccepted) parseLine(pendingLine, pendingLineBytes);
+			// An ephemeral delta line was never accumulated, so it must not be parsed either.
+			const skipParse = pendingLineEphemeral;
+			pendingLineEphemeral = false;
+			if (!skipParse && !pendingLineOversizedAccepted) parseLine(pendingLine, pendingLineBytes);
 			pendingLine = Buffer.alloc(0);
 			pendingLineBytes = 0;
 			pendingLineOversizedAccepted = false;
 		};
 		const parseChunk = (chunk: Buffer) => {
 			if (!input.parser || parserError) return;
-			parserBytes += chunk.length;
-			if (parserBytes > limits.parserStreamBytes) {
-				failParser(new Error("External CLI parser stream exceeded its byte limit."));
-				return;
-			}
 			let start = 0;
 			for (let index = 0; index < chunk.length; index++) {
 				if (chunk[index] !== 0x0a) continue;
@@ -369,8 +428,14 @@ export function runExternalCli(input: {
 		};
 		notifyProcess(initialProcess);
 		child.stdout.on("data", (chunk: Buffer) => {
+			wireBytes += chunk.length;
+			if (wireBytes > MAX_PARSER_WIRE_BYTES) {
+				failParser(new Error("External CLI parser stream exceeded its byte limit."));
+				return;
+			}
 			parseChunk(chunk);
-			writeBoundedLog(child.stdout, stdoutStream, chunk, stdoutLog, limits.stdoutLogBytes);
+			if (input.parser?.shouldLogLine) appendLoggedChunk(chunk);
+			else writeBoundedLog(child.stdout, stdoutStream, chunk, stdoutLog, limits.stdoutLogBytes);
 			input.onStdout?.(chunk);
 			stdoutTail.push(chunk);
 		});
@@ -378,6 +443,12 @@ export function runExternalCli(input: {
 			writeBoundedLog(child.stderr, stderrStream, chunk, stderrLog, limits.stderrLogBytes);
 			input.onStderr?.(chunk);
 			stderrTail.push(chunk);
+			if (!input.parser?.parseStderr || parserError) return;
+			try {
+				const progress = input.parser.parseStderr(chunk.toString("utf-8"));
+				if (progress) reportProgress(progress);
+				abortFromParser();
+			} catch (error) { failParser(error); }
 		});
 		input.registerTimeout?.(() => terminate("timeout"));
 		input.registerStop?.(() => terminate("stop"));
@@ -385,6 +456,29 @@ export function runExternalCli(input: {
 		child.stdin.end(input.promptFilePath ? undefined : input.prompt);
 		let spawnError: Error | undefined;
 		child.once("error", (error) => { spawnError = error; });
+		// When the adapter filters the stdout log, lines are written only once a full
+		// line has been seen; the partial tail is flushed when the stream ends.
+		let logPendingLine = Buffer.alloc(0);
+		const writeLoggedLine = (line: Buffer) => {
+			if (input.parser?.shouldLogLine && !input.parser.shouldLogLine(line.toString("utf-8"))) return;
+			writeBoundedLog(child.stdout, stdoutStream, line, stdoutLog, limits.stdoutLogBytes);
+		};
+		const appendLoggedChunk = (chunk: Buffer) => {
+			let start = 0;
+			for (let index = 0; index < chunk.length; index++) {
+				if (chunk[index] !== 0x0a) continue;
+				writeLoggedLine(Buffer.concat([logPendingLine, chunk.subarray(start, index + 1)]));
+				logPendingLine = Buffer.alloc(0);
+				start = index + 1;
+			}
+			if (start < chunk.length) logPendingLine = Buffer.concat([logPendingLine, chunk.subarray(start)]);
+		};
+		child.stdout.once("end", () => {
+			if (logPendingLine.length > 0) {
+				writeLoggedLine(logPendingLine);
+				logPendingLine = Buffer.alloc(0);
+			}
+		});
 		child.stdout.once("end", () => {
 			if (!input.parser || parserError) return;
 			if (pendingLineBytes > 0) finishPendingLine();
@@ -414,6 +508,8 @@ export function runExternalCli(input: {
 					stderrBytes: stderrLog.total,
 					...(stdoutLog.total > stdoutLog.bytes ? { stdoutTruncated: true } : {}),
 					...(stderrLog.total > stderrLog.bytes ? { stderrTruncated: true } : {}),
+					...(parserTerminal?.externalSessionId ? { externalSessionId: parserTerminal.externalSessionId } : {}),
+					...(parserTerminal?.quotaResetAt ? { quotaResetAt: parserTerminal.quotaResetAt } : {}),
 				};
 				notifyProcess(externalProcess);
 				const stderr = stderrTail.text().trim();
@@ -426,7 +522,7 @@ export function runExternalCli(input: {
 					: timedOut
 						? input.timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE
 						: spawnError?.message ?? parserFailure ?? treeFailure ?? (exitCode === 0 ? undefined : stderr || `External CLI exited with code ${exitCode}.`);
-				if (error && input.preflight && !parserError) invalidateExternalCliPreflight(input.command, input.preflight, classifyInvalidation(error));
+				if (error && input.preflight && !parserError && parserTerminal?.preservePreflightCache !== true) invalidateExternalCliPreflight(input.command, input.preflight, classifyInvalidation(error));
 				const result: ExternalCliRunResult = {
 					output: (!parserError && parserTerminal?.state === "completed" ? parserTerminal.output ?? "" : stdoutTail.text()).trim(),
 					exitCode: timedOut || stopped || spawnError || parserFailure || treeFailure ? 1 : exitCode,

@@ -158,8 +158,14 @@ describe("resolveZCodeOverride", () => {
 
 	it("blocks an effort above subagents.maxThinking before the child starts", () => {
 		assert.throws(() => resolveZCodeOverride({ model: "GLM-5.4:max", thinkingCeiling: "low", agentName: "zcode-scout" }), /exceeds configured maximum 'low'/);
-		const ok = resolveZCodeOverride({ model: "GLM-5.4:medium", thinkingCeiling: "low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
+		// The ceiling compares the requested Pi level (P2-6 ruling), not the mapped ZCode level.
+		assert.throws(() => resolveZCodeOverride({ model: "GLM-5.4:medium", thinkingCeiling: "low", agentName: "zcode-scout" }), /Thinking level 'medium' exceeds configured maximum 'low'/);
+		const ok = resolveZCodeOverride({ model: "GLM-5.4:low", thinkingCeiling: "low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
 		assert.equal(ok.selection?.reasoningLevel, "low");
+	});
+
+	it("validates an explicit thinking request even when the model suffix carries a level (P2-7)", () => {
+		assert.throws(() => resolveZCodeOverride({ model: "GLM-5.4:high", thinking: "turbo", env: { ZCODE_PROVIDER_ID: "account:env" } }), /Invalid ZCode thinking level/);
 	});
 
 	it("validates excludeTools: pattern-safe and never the launcher's Agent", () => {
@@ -359,24 +365,44 @@ describe("preflight spec", () => {
 });
 
 describe("createZCodeJsonlParser hooks", () => {
-	it("classifies ephemeral deltas and decides raw-log lines", () => {
+	it("classifies ephemeral deltas by the real line shape (eventId first, type last)", () => {
 		const parser = createZCodeJsonlParser();
-		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"model.streaming","payload":{"kind":"reasoning_delta"}}`), true);
-		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"model.streaming","payload":{"kind":"text_delta"}}`), true);
-		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"model.streaming","payload":{"kind":"tool_input_delta"}}`), true);
-		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"model.streaming","payload":{"kind":"start"}}`), false);
-		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"turn.completed"}`), false);
-		assert.equal(parser.shouldLogLine?.(`{"type":"model.streaming"}`), false, "streaming deltas never enter the raw stdout log");
-		assert.equal(parser.shouldLogLine?.(`{"type":"turn.completed"}`), true);
+		const streaming = (kind: string): string => `{"eventId":"9f8b","payload":{"assistantMessageId":"msg_1","kind":"${kind}","delta":"x"},"seq":1,"sessionId":"sess_root","timestamp":0,"traceId":"t","turnId":"u","type":"model.streaming"}`;
+		assert.equal(parser.isEphemeralDeltaLine?.(streaming("reasoning_delta").slice(0, 512)), true);
+		assert.equal(parser.isEphemeralDeltaLine?.(streaming("text_delta").slice(0, 512)), true);
+		assert.equal(parser.isEphemeralDeltaLine?.(streaming("tool_input_delta").slice(0, 512)), true);
+		// A tool_call streaming line carries the same assistantMessageId lead.
+		const toolCallStream = `{"eventId":"9f8b","payload":{"assistantMessageId":"msg_1","kind":"tool_call","toolCallId":"call_1","toolName":"Read"},"type":"model.streaming"}`;
+		assert.equal(parser.isEphemeralDeltaLine?.(toolCallStream.slice(0, 512)), true);
+		const toolUpdated = `{"eventId":"9f8b","payload":{"toolCallId":"call_1","toolName":"Read","kind":"result","result":"ok"},"type":"tool.updated"}`;
+		assert.equal(parser.isEphemeralDeltaLine?.(toolUpdated.slice(0, 512)), false);
+		const turnCompleted = `{"eventId":"9f8b","payload":{"usage":{}},"sessionId":"sess_root","type":"turn.completed"}`;
+		assert.equal(parser.isEphemeralDeltaLine?.(turnCompleted.slice(0, 512)), false);
+		// The retired type-first shape is not what ZCode writes; it must not match.
+		assert.equal(parser.isEphemeralDeltaLine?.(`{"type":"model.streaming","payload":{"kind":"reasoning_delta"}}`), false, "artificial type-first lines are not the real shape");
+		assert.equal(parser.shouldLogLine?.(streaming("reasoning_delta")), false, "streaming deltas never enter the raw stdout log");
+		assert.equal(parser.shouldLogLine?.(turnCompleted), true);
 	});
 
-	it("skips oversized non-terminal lines and never a terminal one", () => {
-		const parser = createZCodeJsonlParser({ strategy: "driver" });
-		assert.ok(parser.skipOversizedLine?.(`{"type":"tool.updated","payload":{"kind":"result"`, 900_000));
-		assert.ok(parser.skipOversizedLine?.(`{"type":"session.updated","payload"`, 900_000));
-		assert.ok(parser.skipOversizedLine?.(`{"type":"model.streaming","payload":{"kind":"tool_call"`, 900_000));
-		assert.equal(parser.skipOversizedLine?.(`{"type":"turn.completed","payload"`, 900_000), undefined);
-		assert.equal(parser.skipOversizedLine?.(`{"type":"result"`, 900_000), undefined);
+	it("skips an oversized tool.updated line by its real prefix and closes the tool with a placeholder", () => {
+		const events: Array<{ type?: string; toolCallId?: string; message?: { role?: string; isError?: boolean; content?: Array<{ text?: string }> } }> = [];
+		const parser = createZCodeJsonlParser({ strategy: "driver", callbacks: { onChildEvent: (event) => events.push(event) } });
+		const prefix = `{"eventId":"9f8b","payload":{"toolCallId":"call_big","toolName":"Read","kind":"result","result":"${"x".repeat(200)}`;
+		const progress = parser.skipOversizedLine?.(prefix, 400_000);
+		assert.ok(progress, "a real-shape oversized tool.updated line is skipped");
+		assert.match(progress.message ?? "", /400000 bytes/);
+		const ended = events.find((event) => event.type === "tool_execution_end" && event.toolCallId === "call_big");
+		assert.ok(ended, "the oversized tool is closed so nothing stays in flight");
+		const resultMessage = events.find((event) => event.type === "message_end" && event.message?.toolCallId === "call_big");
+		assert.equal(resultMessage?.message?.isError, true);
+		assert.match(resultMessage?.message?.content?.[0]?.text ?? "", /oversized line skipped/);
+
+		// Other families are never skipped; the runner's size error stands.
+		const streamingPrefix = `{"eventId":"9f8b","payload":{"assistantMessageId":"msg_1","kind":"reasoning_delta"`;
+		assert.equal(parser.skipOversizedLine?.(streamingPrefix, 400_000), undefined, "oversized streaming lines are ephemeral, not skipped tools");
+		assert.equal(parser.skipOversizedLine?.(`{"eventId":"9f8b","payload":{"usage":{}},"type":"turn.completed"`, 400_000), undefined);
+		assert.equal(parser.skipOversizedLine?.(`{"eventId":"9f8b","payload":{"response":"x"},"type":"result"`, 400_000), undefined);
+		assert.equal(parser.skipOversizedLine?.(`{"type":"tool.updated","payload":{"kind":"result"`, 900_000), undefined, "artificial type-first lines are not the real shape");
 	});
 
 	it("routes stderr through the 1308 quota check", () => {
@@ -384,6 +410,25 @@ describe("createZCodeJsonlParser hooks", () => {
 		assert.equal(parser.parseStderr?.("benign"), undefined);
 		assert.ok(parser.parseStderr?.("ProviderBusinessError: [1308] 额度已用尽"));
 		assert.match(parser.getImmediateAbortTerminal?.()?.error ?? "", /1308/);
+	});
+
+	it("matches the 1308 marker across a stderr chunk boundary (P2-8)", () => {
+		const parser = createZCodeJsonlParser({ strategy: "driver" });
+		assert.equal(parser.parseStderr?.("model request failed: ProviderBusinessErro"), undefined, "first chunk alone is not a quota failure");
+		assert.ok(parser.parseStderr?.("r: [1308] 额度将在 2026-12-16 05:00:00 重置"));
+		assert.match(parser.getImmediateAbortTerminal?.()?.error ?? "", /1308/);
+	});
+
+	it("reports the model in direct mode from the real payload shapes (P2-3)", () => {
+		const attempts: Array<{ model?: string; thinking?: string }> = [];
+		const parser = createZCodeJsonlParser({ strategy: "direct", callbacks: { onAttemptStart: (attempt) => attempts.push({ ...attempt }) } });
+		// turn.started carries the launch intent's model selection.
+		parser.parseLine(`{"eventId":"e1","payload":{"intent":{"modelSelection":{"providerId":"account:x","modelId":"GLM-5.4","options":{"reasoningLevel":"high"}}},"turnNumber":0},"sessionId":"sess_root","type":"turn.started"}`);
+		// session.updated carries the model as flat payload fields.
+		parser.parseLine(`{"eventId":"e2","payload":{"modelId":"GLM-5.3-Flash","providerId":"account:y","modelCall":1},"sessionId":"sess_root","type":"session.updated"}`);
+		assert.deepEqual(attempts, [
+			{ model: "GLM-5.3-Flash", thinking: "high", contextLimit: undefined },
+		], "one attempt with the observed model; the flat payload fields must be read too");
 	});
 
 	it("feeds the translator and surfaces the final report", () => {
@@ -394,6 +439,44 @@ describe("createZCodeJsonlParser hooks", () => {
 		const terminal = parser.finish();
 		assert.equal(terminal?.state, "completed");
 		assert.match(terminal?.output ?? "", /TodoRead/);
+	});
+});
+
+describe("launch surface review fixes", () => {
+	it("keeps --disallowed-tools on the --attach path for a huge prompt (P1-1)", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const direct = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, strategy: "direct" });
+		assert.ok(direct.args.includes("--attach"), "a 120 KiB direct prompt travels as an attach file");
+		const disallowed = direct.args[direct.args.indexOf("--disallowed-tools") + 1] ?? "";
+		assert.ok(disallowed.includes("Bash"), `the read-only adapter must still disallow Bash on the attach path, got ${JSON.stringify(disallowed)}`);
+		assert.ok(disallowed.includes("Agent"), "the launcher's Agent tool stays disallowed in direct mode");
+	});
+
+	it("clears a stale provider-config.json from a previous crashed run (P2-4)", () => {
+		const h = launchHarness();
+		const common = { adapter: "zcode" as const, command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, override: { selection: { providerId: "account:env", modelId: "GLM-5.4", reasoningLevel: "low" as const }, model: "GLM-5.4" } };
+		const first = resolveZCodeLaunch(common);
+		assert.equal(first.temporaryDirectories.length, 1);
+		// Same asyncDir + stepIndex: the fixed scratch directory already holds a config.
+		const second = resolveZCodeLaunch(common);
+		assert.ok(fs.existsSync(path.join(second.temporaryDirectories[0]!, "provider-config.json")), "the stale config is replaced, not an EEXIST failure");
+	});
+
+	it("maps the agent tools whitelist into the worker profile (P1-3)", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
+		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
+		assert.match(profile, /tools: \["Read", "Bash", "contact_supervisor", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
+		assert.doesNotMatch(profile, /"Glob"|"Grep"|"TodoWrite"/, "the whitelist never widens to the default set");
+	});
+
+	it("does not fall back to the full toolset when every Pi tool is unmapped (P1-3)", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] });
+		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
+		assert.match(profile, /tools: \["contact_supervisor", "RespondToCoordinator"\]/, "an all-unmapped whitelist narrows to the passthrough name instead of the default set");
+		assert.doesNotMatch(profile, /"Read"|"Glob"|"Grep"|"TodoWrite"/, "no fallback to the default set");
 	});
 });
 

@@ -43,6 +43,10 @@ export interface RunnerSubagentStep {
 	thinking?: string;
 	/** Trailing Claude Code argv for an explicit model/thinking request. */
 	claudeCodeOverrideArgs?: string[];
+	/** The ZCode adapter's resolved model/level/exclusions (applied at launch resolution). */
+	zcodeOverride?: import("./zcode-adapter.ts").ZCodeOverride;
+	/** Token budget the ZCode adapter enforces itself over cumulative full-prompt tokens (P3). */
+	zcodeUsageBudget?: import("./zcode-event-translator.ts").ZCodeUsageBudget;
 	thinkingCeiling?: import("../../shared/model-info.ts").ThinkingLevel;
 	requestedModel?: string;
 	/** The primary model is inherited from the parent session and should not be verified against the child-reported active registry model. */

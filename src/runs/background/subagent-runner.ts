@@ -152,6 +152,7 @@ import { buildExternalCliPrompt, runExternalCli } from "../shared/external-cli-r
 import { resolveClaudeCodeLaunch } from "../shared/claude-code-adapter.ts";
 import { resolveCodexExecLaunch } from "../shared/codex-exec-adapter.ts";
 import { resolveCursorAgentLaunch } from "../shared/cursor-agent-adapter.ts";
+import { isZCodeAdapterId, resolveZCodeLaunch, type ZCodeJsonlParser } from "../shared/zcode-adapter.ts";
 import { resolveExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
 import { formatHerdrMachineHint, prepareHerdrMachineExternalCliRun } from "../shared/herdr-machine.ts";
 import { editsLocalDisk } from "../shared/rex-machine.ts";
@@ -297,6 +298,8 @@ interface StepResult {
 	runner?: ExternalCliRunnerStatus | ExternalJobRunnerStatus;
 	externalProcess?: ExternalProcessStatus;
 	externalJob?: ExternalJobStatus;
+	/** ZCode adapter's own root/child/total usage buckets (set for zcode runs only). */
+	zcodeUsage?: import("../shared/zcode-event-translator.ts").ZCodeUsageSummary;
 }
 
 export async function validateDynamicCollection(schema: JsonSchemaObject | undefined, value: DynamicCollectedResult[]): Promise<void> {
@@ -702,6 +705,8 @@ interface SingleStepContext {
 	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
 	onChildEvent?: (event: ChildEvent) => void;
 	onExternalProcess?: (process: ExternalProcessStatus) => void;
+	/** Throttled parser progress from an external CLI run (ZCode): live step activity. */
+	onExternalParserProgress?: (progress: import("../shared/external-cli-runner.ts").ExternalCliParserProgress) => void;
 	prepareExternalActivity?: (cwd: string, signal: AbortSignal) => Promise<void>;
 	onExternalStreamActivity?: () => void;
 	onExternalJob?: (status: ExternalJobStatus) => void;
@@ -964,13 +969,34 @@ export async function runSingleStepInner(
 				if (retain) await session.retain(); else await session.dispose();
 			}
 		}
+		const zcodeLaunch = isZCodeAdapterId(step.runner.adapter)
+			? resolveZCodeLaunch({
+				adapter: step.runner.adapter,
+				command: step.runner.command,
+				cwd: externalCwd,
+				prompt: buildExternalCliPrompt(step.systemPrompt ?? "", task),
+				asyncDir: path.dirname(ctx.outputFile),
+				stepIndex: ctx.flatIndex,
+				...(step.zcodeOverride ? { override: step.zcodeOverride } : {}),
+				...(step.zcodeUsageBudget ? { usageBudget: step.zcodeUsageBudget } : {}),
+				...(step.tools ? { tools: step.tools } : {}),
+				...(step.toolBudget ? { toolBudget: step.toolBudget } : {}),
+				callbacks: {
+					...(ctx.onAttemptStart ? { onAttemptStart: ctx.onAttemptStart } : {}),
+					onChildEvent: (event) => {
+						transcriptWriter?.writeChildEvent(event);
+						ctx.onChildEvent?.(event);
+					},
+				},
+			})
+			: undefined;
 		const adapterLaunch = step.runner.adapter === "codex-exec" || step.runner.adapter === "codex-exec-writer"
 			? resolveCodexExecLaunch({ adapter: step.runner.adapter, command: step.runner.command, asyncDir: path.dirname(ctx.outputFile), stepIndex: ctx.flatIndex })
 			: step.runner.adapter === "claude-code" || step.runner.adapter === "claude-code-writer"
 				? resolveClaudeCodeLaunch({ adapter: step.runner.adapter, command: step.runner.command, overrideArgs: step.claudeCodeOverrideArgs })
 				: step.runner.adapter === "cursor-agent" || step.runner.adapter === "cursor-agent-writer"
 					? resolveCursorAgentLaunch({ adapter: step.runner.adapter, command: step.runner.command, cwd: externalCwd, asyncDir: path.dirname(ctx.outputFile), stepIndex: ctx.flatIndex })
-				: undefined;
+					: zcodeLaunch;
 		const runner = resolveExternalCliRunnerStatus({ ...step.runner, ...(adapterLaunch ? { args: adapterLaunch.args } : {}), ...(step.machine ? { machine: step.machine } : {}) });
 		const outputSnapshot = captureSingleOutputSnapshot(step.outputPath);
 		const onExternalOutput = (chunk: Buffer): void => {
@@ -981,7 +1007,9 @@ export async function runSingleStepInner(
 			command: adapterLaunch?.command ?? runner.command,
 			args: adapterLaunch?.args ?? runner.args,
 			cwd: externalCwd,
-			prompt: buildExternalCliPrompt(step.systemPrompt ?? "", task),
+			// The ZCode launch carries its own prompt (launcher prompt in driver mode,
+			// the context-rules task prompt in direct mode) in place of the raw one.
+			prompt: zcodeLaunch?.prompt ?? buildExternalCliPrompt(step.systemPrompt ?? "", task),
 			asyncDir: path.dirname(ctx.outputFile),
 			stepIndex: ctx.flatIndex,
 			environment: adapterLaunch?.environment,
@@ -995,6 +1023,7 @@ export async function runSingleStepInner(
 			timeoutMessage: ctx.timeoutMessage,
 			stopMessage: ctx.stopMessage,
 			onProcess: ctx.onExternalProcess,
+			...(ctx.onExternalParserProgress ? { onParserProgress: ctx.onExternalParserProgress } : {}),
 			onStdout: onExternalOutput,
 			onStderr: onExternalOutput,
 		});
@@ -1003,6 +1032,11 @@ export async function runSingleStepInner(
 		const externalProcess = preparedExternal.decorateProcess(ran.externalProcess);
 		const external = step.machine ? decorateHerdrMachineResult(ran, step.machine, step.runner.adapter) : ran;
 		const settled = settleExternalOutput(external, outputSnapshot, { runner, externalProcess });
+		// The ZCode parser owns the authoritative usage and session ids; every other
+		// adapter leaves both undefined and the pre-existing result shape stands.
+		const zcodeParser: ZCodeJsonlParser | undefined = zcodeLaunch?.parser;
+		const zcodeUsage = zcodeParser?.getUsage();
+		const zcodeExternalSessionId = zcodeParser?.getExternalSessionId();
 		return omitUndefinedProperties({
 			agent: step.agent,
 			...(childSessionName ? { sessionName: childSessionName } : {}),
@@ -1018,6 +1052,19 @@ export async function runSingleStepInner(
 			outputSaveError: settled.outputSaveError,
 			artifactOutputSaveFailed: settled.artifactOutputSaveFailed,
 			metadataSaveError: settled.metadataSaveError,
+			...(zcodeUsage ? {
+				usage: {
+					input: zcodeUsage.total.inputTokens,
+					output: zcodeUsage.total.outputTokens,
+					cacheRead: zcodeUsage.total.cacheReadTokens,
+					cacheWrite: zcodeUsage.total.cacheWriteTokens,
+					cost: 0,
+					turns: zcodeUsage.total.modelRequestCount,
+				},
+			} : {}),
+			...(zcodeUsage ? { zcodeUsage } : {}),
+			...(zcodeExternalSessionId && !externalProcess.externalSessionId ? { externalProcess: { ...externalProcess, externalSessionId: zcodeExternalSessionId } } : {}),
+			...(transcriptWriter ? { transcriptPath: artifactPaths?.transcriptPath, ...(transcriptWriter.getError() ? { transcriptError: transcriptWriter.getError() } : {}) } : {}),
 			runner,
 			externalProcess: externalProcess,
 		});
@@ -3090,6 +3137,8 @@ export async function runSubagent(
 		setOptionalProperty(step, "error", stopped || childStopped ? stopMessage : timedOut ? (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.error);
 		setOptionalProperty(step, "transcriptPath", singleResult.transcriptPath ?? step.transcriptPath);
 		setOptionalProperty(step, "transcriptError", singleResult.transcriptError);
+		// ZCode-only: the adapter's own usage buckets, next to the merged Pi-shaped usage.
+		setOptionalProperty(step, "zcodeUsage", singleResult.zcodeUsage);
 		setOptionalProperty(step, "agentContract", singleResult.agentContract);
 		if (recordLaunchContractDigest) setOptionalProperty(step, "launchContractDigest", singleResult.launchContractDigest);
 		setOptionalProperty(step, "launchResolvedExtensions", singleResult.launchResolvedExtensions);
@@ -3116,6 +3165,18 @@ export async function runSubagent(
 			costUsd: pendingParallelUsageCost.costUsd + totalCost.costUsd,
 		};
 		refreshUsageBudget();
+	};
+	// Live activity from an external CLI parser (ZCode): a light touch on the
+	// step's progress fields; the tool/usage detail still arrives as child events.
+	const updateStepFromParserProgress = (flatIndex: number, progress: import("../shared/external-cli-runner.ts").ExternalCliParserProgress): void => {
+		const step = statusPayload.steps[flatIndex];
+		if (!step) return;
+		const now = Date.now();
+		setOptionalProperty(step, "progressText", progress.message ?? progress.phase);
+		setOptionalProperty(step, "progressUpdatedAt", now);
+		statusPayload.lastActivityAt = now;
+		statusPayload.lastUpdate = now;
+		writeStatusPayload(false);
 	};
 	const updateStepFromChildEvent = (flatIndex: number, event: ChildEvent): void => {
 		const step = statusPayload.steps[flatIndex];
@@ -3941,6 +4002,7 @@ export async function runSubagent(
 					onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking, attempt.contextLimit),
 					onChildEvent: (event) => updateStepFromChildEvent(fi, event),
 					onExternalProcess: (process) => updateExternalProcess(fi, process),
+					onExternalParserProgress: (progress) => updateStepFromParserProgress(fi, progress),
 					prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(fi, externalCwd, signal),
 					onExternalStreamActivity: () => recordExternalStreamActivity(fi),
 					onExternalJob: (externalJob) => updateExternalJob(fi, externalJob),
@@ -4316,6 +4378,7 @@ export async function runSubagent(
 							onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking, attempt.contextLimit),
 							onChildEvent: (event) => updateStepFromChildEvent(fi, event),
 							onExternalProcess: (process) => updateExternalProcess(fi, process),
+							onExternalParserProgress: (progress) => updateStepFromParserProgress(fi, progress),
 							prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(fi, externalCwd, signal),
 							onExternalStreamActivity: () => recordExternalStreamActivity(fi),
 							onExternalJob: (externalJob) => updateExternalJob(fi, externalJob),
@@ -4666,6 +4729,7 @@ export async function runSubagent(
 				toolTimeoutMs: seqStep.toolTimeoutMs ?? config.toolTimeoutMs,
 				onAttemptStart: (attempt) => updateStepModel(flatIndex, attempt.model, attempt.thinking, attempt.contextLimit),
 				onChildEvent: (event) => updateStepFromChildEvent(flatIndex, event),
+			onExternalParserProgress: (progress) => updateStepFromParserProgress(flatIndex, progress),
 				onExternalProcess: (process) => updateExternalProcess(flatIndex, process),
 				prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(flatIndex, externalCwd, signal),
 				onExternalStreamActivity: () => recordExternalStreamActivity(flatIndex),

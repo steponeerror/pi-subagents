@@ -395,13 +395,17 @@ describe("ZCode event translator", () => {
 	});
 
 	describe("oversized line accounting", () => {
-		it("records skipped oversized lines as gentle progress", () => {
+		it("closes a skipped oversized tool with a placeholder result and gentle progress", () => {
 			const h = createHarness("driver");
-			const progress = h.translator.recordSkippedOversized(900_000);
+			const progress = h.translator.endSkippedOversizedTool("call_big", 900_000);
 			assert.equal(progress.phase, "tool");
 			assert.match(progress.message ?? "", /900000 bytes/);
-			const again = h.translator.recordSkippedOversized(400_000);
+			const again = h.translator.endSkippedOversizedTool("call_other", 400_000);
 			assert.match(again.message ?? "", /2 skipped/);
+			const ends = h.events.filter((event: { type?: string; toolCallId?: string }) => event.type === "tool_execution_end");
+			assert.deepEqual(ends.map((event: { toolCallId?: string }) => event.toolCallId), ["call_big", "call_other"]);
+			const results = h.events.filter((event: { type?: string; message?: { role?: string; isError?: boolean; content?: Array<{ text?: string }> } }) => event.type === "message_end" && event.message?.role === "toolResult");
+			assert.match(results[0]?.message?.content?.[0]?.text ?? "", /oversized line skipped \(900000 bytes\)/);
 		});
 	});
 

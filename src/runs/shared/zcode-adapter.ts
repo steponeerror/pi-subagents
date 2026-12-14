@@ -77,7 +77,9 @@ const PI_TOOL_TO_ZCODE: Record<string, string> = {
  * dropped, so the mapping can never widen a whitelist.
  */
 export function mapPiToolToZCode(toolName: string): string | undefined {
-	const zcodeName = PI_TOOL_TO_ZCODE[toolName.trim().toLowerCase()];
+	const key = toolName.trim().toLowerCase();
+	// Own properties only: prototype keys like "constructor" would stringify a function into argv.
+	const zcodeName = Object.hasOwn(PI_TOOL_TO_ZCODE, key) ? PI_TOOL_TO_ZCODE[key] : undefined;
 	if (zcodeName) return zcodeName;
 	return /^[A-Za-z0-9_:.*-]+$/.test(toolName) && toolName.trim().length > 0 ? toolName.trim() : undefined;
 }
@@ -108,7 +110,8 @@ const ATTACH_HELPER_PROMPT = "请完整阅读附件文件中的 <System instruct
 export interface ZCodeModelSelection {
 	providerId: string;
 	modelId: string;
-	reasoningLevel: ZCodeReasoningLevel;
+	/** Omitted when neither the launch nor the agent names a Pi thinking level. */
+	reasoningLevel?: ZCodeReasoningLevel;
 }
 
 export interface ZCodeOverride {
@@ -165,11 +168,13 @@ function readDefaultProviderId(configPath: string): string | undefined {
 	return typeof selection?.providerId === "string" && selection.providerId ? selection.providerId : undefined;
 }
 
-function validateExcludeTools(excludeTools: readonly string[] | undefined): readonly string[] | undefined {
+export function validateExcludeTools(excludeTools: readonly string[] | undefined): readonly string[] | undefined {
 	if (!excludeTools) return undefined;
 	for (const tool of excludeTools) {
-		// ZCode-style MCP names contain double underscores; Pi-style ones contain slashes.
-		if (!/^[A-Za-z0-9_:.*\\/-]+$/.test(tool)) throw new Error(`Invalid ZCode excludeTools entry ${JSON.stringify(tool)}; expected ZCode or Pi tool names.`);
+		// ZCode-style MCP names contain double underscores; Pi-style ones contain
+		// slashes. A wildcard is refused explicitly: exclusions only narrow, and a
+		// bare "*" reads as "exclude everything", which the adapter must not mean.
+		if (tool === "*" || !/^[A-Za-z0-9_:./\\/-]+$/.test(tool)) throw new Error(`Invalid ZCode excludeTools entry ${JSON.stringify(tool)}; expected ZCode or Pi tool names.`);
 		if (tool === "Agent") throw new Error("ZCode excludeTools cannot remove 'Agent': the driver launcher needs it to start the worker.");
 	}
 	return excludeTools;
@@ -216,20 +221,23 @@ export function resolveZCodeOverride(input: {
 		baseModel = split.baseModel;
 		piLevel = split.thinkingSuffix?.slice(1);
 	}
-	if (!piLevel && input.thinking !== undefined) {
+	if (input.thinking !== undefined) {
 		const thinking = input.thinking.trim();
+		// An explicit request is validated even when the model suffix already
+		// carries a level, so `model: x:high` + `thinking: turbo` is an error.
 		if (!(THINKING_LEVELS as readonly string[]).includes(thinking)) {
 			throw new Error(`Invalid ZCode thinking level ${JSON.stringify(input.thinking)}; expected one of ${THINKING_LEVELS.join(", ")}.`);
 		}
-		piLevel = thinking;
+		if (!piLevel) piLevel = thinking;
 	}
 	if (!piLevel && !baseModel) {
 		return excludeTools && excludeTools.length > 0 ? { excludeTools: [...excludeTools] } : undefined;
 	}
 	if (piLevel) {
-		// The ceiling compares the effective ZCode reasoning level, so a Pi
-		// request of `medium` under `maxThinking: low` is legal (it maps to low).
-		assertThinkingWithinCeiling({ model: `:${mapPiThinkingToZCodeReasoningLevel(piLevel)}`, ceiling: input.thinkingCeiling, agent: input.agentName, runId: input.runId });
+		// The ceiling compares the requested Pi level (same rule as the Pi-native
+		// runner), not the ZCode level it maps to; the mapped level is legal by
+		// construction because the mapping's range is exactly the ZCode levels.
+		assertThinkingWithinCeiling({ model: `:${piLevel}`, ceiling: input.thinkingCeiling, agent: input.agentName, runId: input.runId });
 	}
 	if (!baseModel) {
 		throw new Error(`A ZCode reasoning level needs a model to pin: no model was named on the launch or the agent, so ${JSON.stringify(`:${piLevel}`)} cannot be applied.`);
@@ -243,7 +251,7 @@ export function resolveZCodeOverride(input: {
 		throw new Error(`Cannot resolve a ZCode providerId for model ${JSON.stringify(baseModel)}; name it as '<providerId>/<modelId>', set ZCODE_PROVIDER_ID, or configure defaultModelSelection.providerId in ~/.zcode/v2/provider_config.json.`);
 	}
 	return {
-		selection: { providerId, modelId, reasoningLevel: mapPiThinkingToZCodeReasoningLevel(piLevel!) },
+		selection: { providerId, modelId, ...(piLevel !== undefined ? { reasoningLevel: mapPiThinkingToZCodeReasoningLevel(piLevel) } : {}) },
 		model: baseModel,
 		...(excludeTools && excludeTools.length > 0 ? { excludeTools: [...excludeTools] } : {}),
 	};
@@ -348,9 +356,13 @@ export interface ZCodeJsonlParser extends ExternalCliParser {
 	getExternalSessionId(): string | undefined;
 }
 
-const EPHEMERAL_DELTA_PREFIX = /"type":"model\.streaming"/.source;
-const EPHEMERAL_DELTA_KINDS = /"kind":"(?:reasoning_delta|text_delta|tool_input_delta)"/.source;
-const SKIPPABLE_OVERSIZED_PREFIX = /"type":"(?:tool\.updated|session\.updated|model\.streaming)"/.source;
+// Real stream lines start {"eventId":"…","payload":{… and only carry "type" at
+// the very end, so prefix classification anchors on the leading keys. A
+// model.streaming line always carries payload.assistantMessageId; a tool.updated
+// line always carries payload.toolCallId.
+const STREAMING_LINE_PREFIX = /^\{"eventId":"[^"]+","payload":\{"assistantMessageId":"msg_/;
+const TOOL_UPDATED_LINE_PREFIX = /^\{"eventId":"[^"]+","payload":\{"toolCallId":"call_/;
+const TOOL_CALL_ID_IN_PREFIX = /"toolCallId":"([^"]+)"/;
 
 export function createZCodeJsonlParser(input?: {
 	strategy?: ZCodeExecutionStrategy;
@@ -368,16 +380,19 @@ export function createZCodeJsonlParser(input?: {
 			return translator.handleEvent(event);
 		},
 		isEphemeralDeltaLine(prefix) {
-			return new RegExp(EPHEMERAL_DELTA_PREFIX).test(prefix) && new RegExp(EPHEMERAL_DELTA_KINDS).test(prefix);
+			return STREAMING_LINE_PREFIX.test(prefix);
 		},
 		shouldLogLine(line) {
 			return !line.includes('"type":"model.streaming"');
 		},
 		skipOversizedLine(prefix, byteLength) {
 			// A terminal event's line is never skipped: dropping it would discard the
-			// answer or mask the failure, so the runner's size error stands.
-			if (!new RegExp(SKIPPABLE_OVERSIZED_PREFIX).test(prefix)) return undefined;
-			return translator.recordSkippedOversized(byteLength);
+			// answer or mask the failure, so the runner's size error stands. A skipped
+			// tool.updated line ends as a placeholder result so no tool stays in flight.
+			if (!TOOL_UPDATED_LINE_PREFIX.test(prefix)) return undefined;
+			const toolCallId = TOOL_CALL_ID_IN_PREFIX.exec(prefix)?.[1];
+			if (toolCallId === undefined) return undefined;
+			return translator.endSkippedOversizedTool(toolCallId, byteLength);
 		},
 		parseStderr(chunk) {
 			return translator.handleStderrChunk(chunk);
@@ -441,7 +456,10 @@ export function resolveZCodeLaunch(input: {
 	args: string[];
 	prompt: string;
 	promptFilePath?: string;
+	finalOutputPath?: undefined;
 	temporaryDirectories: string[];
+	/** The scratch directories above are created during resolution, so the runner removes them after the run. */
+	temporaryDirectoriesOwned: boolean;
 	temporaryFiles: string[];
 	environment: { allowlist: readonly string[]; values?: Record<string, string> };
 	preflight: ExternalCliPreflightSpec;
@@ -470,7 +488,12 @@ export function resolveZCodeLaunch(input: {
 		// tell a per-run pin from an operator profile.
 		fs.mkdirSync(tempDirPath, { recursive: true, mode: 0o700 });
 		fs.chmodSync(tempDirPath, 0o700);
+		// Register before writing: a crash mid-write must still leave the runner a
+		// directory it will clean up.
+		temporaryDirectories.push(tempDirPath);
 		const configPath = path.join(tempDirPath, "provider-config.json");
+		// A previous run of the same step may have crashed between create and write.
+		fs.rmSync(configPath, { force: true });
 		const descriptor = fs.openSync(configPath, "wx", 0o600);
 		try {
 			fs.writeFileSync(descriptor, JSON.stringify({
@@ -478,13 +501,12 @@ export function resolveZCodeLaunch(input: {
 				config: {
 					providerConfigRules: { providerRules: [] },
 					modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
-					defaultModelSelection: { providerId: selection.providerId, modelId: selection.modelId, options: { reasoningLevel: selection.reasoningLevel } },
+					defaultModelSelection: { providerId: selection.providerId, modelId: selection.modelId, ...(selection.reasoningLevel !== undefined ? { options: { reasoningLevel: selection.reasoningLevel } } : {}) },
 				},
 			}, null, "\t"), { encoding: "utf-8", flag: "wx" });
 		} finally {
 			fs.closeSync(descriptor);
 		}
-		temporaryDirectories.push(tempDirPath);
 		environmentValues.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = configPath;
 	}
 
@@ -560,6 +582,7 @@ export function resolveZCodeLaunch(input: {
 		const promptFilePath = path.join(input.asyncDir, `external-${input.stepIndex}.zcode-prompt.md`);
 		args.push("--attach", promptFilePath);
 		args.push("--prompt", ATTACH_HELPER_PROMPT);
+		args.push("--disallowed-tools", disallow.join(" "));
 		return finalizeLaunch(input, command, args, runPrompt, promptFilePath, temporaryDirectories, temporaryFiles, environmentValues, disallow);
 	} else {
 		runPrompt = promptWithRules;
@@ -593,6 +616,7 @@ function finalizeLaunch(
 		prompt,
 		...(promptFilePath !== undefined ? { promptFilePath } : {}),
 		temporaryDirectories,
+		temporaryDirectoriesOwned: temporaryDirectories.length > 0,
 		temporaryFiles,
 		environment: { allowlist: ZCODE_ENV_ALLOWLIST, ...(values !== undefined ? { values } : {}) },
 		preflight: {
