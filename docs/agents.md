@@ -149,6 +149,33 @@ node --experimental-strip-types --import ./test/support/register-loader.mjs \
 
 Both smoke reports record `authentication: "existing-cli-required"`, `settingSources: "user"`, and `userSettingsTrust: "required"` without recording credential details. For read-only, confirm `terminalState` is `completed` and `writeCanaryExists` is `false`. For writer, confirm `terminalState` is `completed` and `writeCanaryMatches` is `true`. `durationMs` records cold process time. If authentication is missing or revoked, repair the normal local Claude Code login and rerun the smoke. Reports do not contain raw protocol output or credentials.
 
+#### ZCode CLI profiles
+
+The built-in `zcode` and `zcode-writer` profiles are the supported ZCode CLI one-shot modes. Both require an installed ZCode CLI (the CLI build, not the old desktop binary at `/opt/ZCode`, which launches refuse) that is already authenticated through its normal local login, and they trust the user-level ZCode agent profiles and provider settings. Review those profiles before using either profile.
+
+| Profile | Access | Worker tools |
+|---|---|---|
+| `zcode` | Handoff-only read-only analysis | `Read, Glob, Grep, TodoWrite, TodoRead` + MCP codegraph explore |
+| `zcode-writer` | Explicit workspace file edits | the read-only set plus `Write, Edit, Bash` |
+
+Each launch runs in one of two modes. **Driver** mode (the default) writes a temporary worker profile (`pislim-*.md`, `0600`, deleted when the run ends) into `~/.zcode/agents`, and the root ZCode session only starts that one worker through its `Agent` tool, so the worker's prompt and tool set are exactly what pi-subagents resolved. **Direct** mode runs the prompt in the root session itself; it is what `--resume` uses, and today resume is only prepared at the argument level: the child's `externalSessionId` is recorded in `status.json` for manual continuation, but `subagent_resume` is not wired for ZCode yet. A resumed session keeps the model saved inside it and runs without the temporary worker profile.
+
+A ZCode agent's frontmatter may pin a Pi `tools` whitelist (the read-only built-in defaults to `Read, Glob, Grep, TodoWrite, TodoRead` plus the codegraph explore MCP tool; the writer adds `Write, Edit, Bash`). Pi tool names without a ZCode counterpart — such as `contact_supervisor` — are dropped, the mapping can never widen the set, and a whitelist that maps to no ZCode tool fails the launch rather than falling back to the full set or handing ZCode an empty list (which ZCode could read as "no limit"). `excludeTools` narrows further and turns into `--disallowed-tools` entries.
+
+A `model`, and a thinking level carried on it as a `:level` suffix, are what these two adapters accept from a launch; the same fields work in agent frontmatter, and a suffix wins over frontmatter `thinking`. The model becomes a per-run provider pin (a temporary `provider-config.json`, deleted after the run) rather than a Pi child model, and the provider id resolves from the model's `<providerId>/` prefix, `ZCODE_PROVIDER_ID`, or `defaultModelSelection.providerId` in `~/.zcode/v2/provider_config.json` — a launch that cannot resolve one fails by name. ZCode only has three reasoning levels, so Pi's levels collapse onto them: `off`, `minimal`, `low`, and `medium` map to `low`, `high` and `xhigh` map to `high`, and `max` stays `max`; anything else fails the launch before the child starts. `subagents.maxThinking` applies the way it does to a native Pi child: it is compared on the requested Pi level, not on the ZCode level that level maps to.
+
+A ZCode 5-hour quota exhaustion (provider error code `1308`) is non-retryable: the run terminates immediately, keeps its preflight cache, and the failure names the reset time (`reset_at`) when ZCode reports one. Cumulative full-prompt tokens are guarded by `usageBudget.tokens.hard` (default 15,000,000; ZCode's usage input figure already includes cache reads), with `soft` printing a stderr warning only. `toolBudget` is unsupported and fails the launch. An enforced `subagents.modelScope` applies to the model id that will reach the CLI, and a launch that pins no model fails closed under enforcement. One known second-phase improvement: today every ZCode step of a chain receives the full configured token budget and counts its own process against it, rather than spending down what earlier steps left; the per-call Pi-side usage budget still applies on top.
+
+Maintainers can opt in to a read-only canary:
+
+```bash
+PI_SUBAGENTS_ZCODE_SMOKE=1 \
+node --experimental-strip-types --import ./test/support/register-loader.mjs \
+  --test test/integration/zcode-smoke.test.ts
+```
+
+The smoke dispatches one read-only task through the real CLI and asserts the write canary was not created, the reply is non-empty, `status.json` recorded tool progress and `externalProcess.externalSessionId`, and the temporary `pislim-*.md` profile and `provider-config.json` were removed. Without the environment variable the file is skipped.
+
 #### Cursor CLI profiles
 
 The built-in `cursor-agent` and `cursor-agent-writer` profiles are the supported Cursor CLI one-shot modes. Both require an installed Cursor CLI and either `CURSOR_API_KEY` or an existing local login.
