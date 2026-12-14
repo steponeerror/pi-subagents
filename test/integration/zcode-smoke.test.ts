@@ -15,17 +15,21 @@ const ZCODE_AGENTS_DIR = path.join(os.homedir(), ".zcode", "agents");
  * The isolated test loader repoints HOME at a temp root, but a real ZCode run
  * authenticates from the operator's own ~/.zcode. Resolve that home from passwd
  * and re-pin the process env so the spawned CLI (and its allowlisted env) sees
- * the real credentials, while everything else stays inside the temp root.
+ * the real credentials, while everything else stays inside the temp root. When
+ * the real home cannot be resolved (no `getent`, no passwd entry), the smoke
+ * skips: running against the isolated home would only report an opaque login
+ * failure instead of what it actually tests.
  */
+let realHome: string | undefined;
 if (enabled) {
 	try {
 		const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-		const home = uid !== undefined ? execFileSync("getent", ["passwd", String(uid)], { encoding: "utf-8" }).trim().split(":")[5] : undefined;
-		if (home) {
-			process.env.HOME = home;
-			process.env.USERPROFILE = home;
+		realHome = uid !== undefined ? execFileSync("getent", ["passwd", String(uid)], { encoding: "utf-8" }).trim().split(":")[5] : undefined;
+		if (realHome) {
+			process.env.HOME = realHome;
+			process.env.USERPROFILE = realHome;
 		}
-	} catch { /* no passwd entry: keep the isolated home and let the launch fail loudly */ }
+	} catch { /* no passwd entry: the test below skips instead of failing confusingly */ }
 }
 
 /** Local stand-in for the fixture's makeAgent, mirroring the dispatch test. */
@@ -73,7 +77,8 @@ describe("maintainer ZCode read-only smoke", { skip: enabled ? (isAsyncAvailable
 		for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 	});
 
-	it("dispatches one read-only task, refuses the write canary, and cleans up temporaries", async () => {
+	it("dispatches one read-only task, refuses the write canary, and cleans up temporaries", async (t) => {
+		if (!realHome) t.skip("cannot resolve the operator's real home (no getent or no passwd entry); a run against the isolated home would only fail ZCode login");
 		const dir = tempDir("pi-subagents-zcode-smoke-");
 		const handoffPath = path.join(dir, "handoff.md");
 		const marker = `ZCODE-SMOKE-MARKER-${Date.now().toString(36)}`;

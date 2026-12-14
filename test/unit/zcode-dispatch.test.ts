@@ -279,6 +279,27 @@ describe("ZCode adapter registration and contract", () => {
 		assert.equal(validateCodeOwnedProfileRunner({ name: "zcode", runner: { type: "external-cli", adapter: "zcode" } }), undefined);
 	});
 
+	it("accepts runner.contextWindow and runner.strategy on ZCode runners and rejects them elsewhere (slice 4)", () => {
+		const dir = tempDir();
+		const agentsDir = path.join(dir, ".pi", "agents");
+		fs.mkdirSync(agentsDir, { recursive: true });
+		const runner = (extra: string): string => `---\nname: placeholder\ndescription: placeholder\nrunner:\n  type: external-cli\n  command: zcode\n${extra}---\nReview.\n`;
+		fs.writeFileSync(path.join(agentsDir, "zc-tuned.md"), runner("  adapter: zcode\n  contextWindow: 100000\n  strategy: direct\n").replace("name: placeholder", "name: zc-tuned"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "zc-low-window.md"), runner("  adapter: zcode\n  contextWindow: 15000\n").replace("name: placeholder", "name: zc-low-window"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "zc-frac-window.md"), runner("  adapter: zcode\n  contextWindow: 100.5\n").replace("name: placeholder", "name: zc-frac-window"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "zc-bad-strategy.md"), runner("  adapter: zcode\n  strategy: subagent\n").replace("name: placeholder", "name: zc-bad-strategy"), "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "codex-window.md"), runner("  adapter: codex-exec\n  contextWindow: 100000\n").replace("name: placeholder", "name: codex-window"), "utf-8");
+		const discovered = discoverAgentsAll(dir);
+		const tuned = discovered.project.find((candidate) => candidate.name === "zc-tuned");
+		const tunedRunner = tuned?.runner?.type === "external-cli" ? tuned.runner : undefined;
+		assert.equal(tunedRunner?.contextWindow, 100000);
+		assert.equal(tunedRunner?.strategy, "direct");
+		for (const bad of ["zc-low-window", "zc-frac-window", "zc-bad-strategy", "codex-window"]) {
+			assert.equal(discovered.project.some((candidate) => candidate.name === bad), false, `${bad} must fail to load`);
+			assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === bad)?.error ?? "", /contextWindow|strategy/);
+		}
+	});
+
 	it("lists both adapters among the builtin agent names", () => {
 		assert.ok((BUILTIN_AGENT_NAMES as readonly string[]).includes("zcode"));
 		assert.ok((BUILTIN_AGENT_NAMES as readonly string[]).includes("zcode-writer"));
@@ -506,5 +527,44 @@ describe("ZCode single-launch dispatch", () => {
 		const runDir = path.join(ASYNC_DIR, id);
 		const leftoverTmp = fs.existsSync(runDir) ? fs.readdirSync(runDir).filter((name) => name.endsWith(".zcode-tmp")) : [];
 		assert.deepEqual(leftoverTmp, [], "temporary provider-config directory was not removed");
+	});
+
+	it("dispatches runner.strategy: direct without launcher argv or worker profile artifacts", asyncOnly, async () => {
+		const dir = tempDir("zc-e2e-direct-");
+		const evidence = path.join(dir, "argv.jsonl");
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			require("node:fs").appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ argv: process.argv.slice(1) }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: {} }) + "\\n");
+			process.exit(0);
+		`);
+		const zcodeAgentsDir = path.join(os.homedir(), ".zcode", "agents");
+		const listWorkers = (): string[] => { try { return fs.readdirSync(zcodeAgentsDir).filter((name) => /^pislim-.*\.md$/.test(name)); } catch { return []; } };
+		const workersBefore = listWorkers();
+		const id = `zc-dispatch-direct-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { runner: { type: "external-cli", adapter: "zcode", command, strategy: "direct" } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-direct-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		const resultPath = await waitForAsyncResultFile(id, 15_000);
+		const result = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { success?: boolean; results?: Array<{ output?: string; error?: string }> };
+		assert.equal(result.results?.[0]?.output, "done", `direct run must settle normally, got: ${result.results?.[0]?.error ?? ""}`);
+
+		const records = fs.existsSync(evidence)
+			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv?: string[] })
+			: [];
+		const launch = records.find((record) => record.argv?.includes("--mode"));
+		assert.ok(launch, "fake zcode recorded no real launch");
+		const argvText = (launch.argv ?? []).join(" ");
+		assert.ok(!argvText.includes("--agent-always-background"), `direct argv must not launch a driver, got: ${argvText}`);
+		assert.ok(!argvText.includes("--attach"), "the short direct prompt travels inline");
+		assert.ok(argvText.includes("Review the handoff"), "direct mode delivers the task itself, not a launcher prompt");
+		const workersLeft = listWorkers().filter((name) => !workersBefore.includes(name));
+		assert.deepEqual(workersLeft, [], "direct mode must not write a pislim worker profile");
 	});
 });

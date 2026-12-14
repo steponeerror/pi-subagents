@@ -2181,7 +2181,24 @@ function parseAgentRunnerFrontmatter(raw: string | undefined, agentName: string)
 		throw new Error(`Agent '${agentName}' external-cli runner promptDelivery must be 'stdin'.`);
 	}
 	const capabilities = parseExternalCliCapabilityNarrowing(runner.capabilities, `Agent '${agentName}' external-cli runner capabilities`);
-	const supported = new Set(["type", "adapter", "command", "args", "promptDelivery", "capabilities"]);
+	// ZCode-only launch tuning (slice 4): a context-window overlay that makes
+	// ZCode auto-compact earlier, and the driver/direct run-mode choice.
+	const zcodeRunner = isZCodeAdapterId(runner.adapter);
+	let contextWindow: number | undefined;
+	if (zcodeRunner && runner.contextWindow !== undefined) {
+		if (typeof runner.contextWindow !== "number" || !Number.isInteger(runner.contextWindow) || runner.contextWindow < 20000 || runner.contextWindow > 4_000_000) {
+			throw new Error(`Agent '${agentName}' external-cli runner contextWindow must be an integer between 20000 and 4000000.`);
+		}
+		contextWindow = runner.contextWindow;
+	}
+	let strategy: "driver" | "direct" | undefined;
+	if (zcodeRunner && runner.strategy !== undefined) {
+		if (runner.strategy !== "driver" && runner.strategy !== "direct") {
+			throw new Error(`Agent '${agentName}' external-cli runner strategy must be 'driver' or 'direct'.`);
+		}
+		strategy = runner.strategy;
+	}
+	const supported = new Set(["type", "adapter", "command", "args", "promptDelivery", "capabilities", ...(zcodeRunner ? ["contextWindow", "strategy"] : [])]);
 	const unknown = Object.keys(runner).filter((key) => !supported.has(key));
 	if (unknown.length > 0) throw new Error(`Agent '${agentName}' external-cli runner has unsupported fields: ${unknown.join(", ")}.`);
 	const runnerArgs = Array.isArray(runner.args) ? runner.args.filter((arg): arg is string => typeof arg === "string") : undefined;
@@ -2191,6 +2208,8 @@ function parseAgentRunnerFrontmatter(raw: string | undefined, agentName: string)
 		command: runner.command.trim(),
 		...(runnerArgs?.length ? { args: runnerArgs } : {}),
 		...(runner.promptDelivery ? { promptDelivery: "stdin" as const } : {}),
+		...(contextWindow !== undefined ? { contextWindow } : {}),
+		...(strategy !== undefined ? { strategy } : {}),
 		...(capabilities ? { capabilities } : {}),
 	};
 }

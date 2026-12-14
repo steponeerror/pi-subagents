@@ -87,7 +87,9 @@ export function mapPiToolToZCode(toolName: string): string | undefined {
 	// Own properties only: prototype keys like "constructor" would stringify a function into argv.
 	const zcodeName = Object.hasOwn(PI_TOOL_TO_ZCODE, key) ? PI_TOOL_TO_ZCODE[key] : undefined;
 	if (zcodeName) return zcodeName;
-	return /^[A-Za-z0-9_:.*-]+$/.test(toolName) && toolName.trim().length > 0 ? toolName.trim() : undefined;
+	// No `*`: a wildcarded name is not a tool, and carrying the star would let a
+	// whitelist smuggle an unbounded entry past the mapping.
+	return /^[A-Za-z0-9_:.-]+$/.test(toolName) && toolName.trim().length > 0 ? toolName.trim() : undefined;
 }
 
 /** Pi-side tool names with no ZCode counterpart; the mapping drops them. */
@@ -323,6 +325,9 @@ function resolveWorkerTools(adapter: ZCodeAdapterId, tools: readonly string[] | 
 	let list = tools !== undefined && tools.length > 0
 		? [...new Set(tools.map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined))]
 		: [...(adapter === ZCODE_ADAPTER_ID ? ZCODE_READ_ONLY_TOOLS : ZCODE_WRITER_TOOLS)];
+	// Symmetric with excludeTools: the driver launcher starts the worker through
+	// the Agent tool, so the worker profile must never carry it either.
+	if (list.includes("Agent")) throw new Error("The ZCode tools whitelist cannot include 'Agent': the driver launcher needs it to start the worker.");
 	const excluded = new Set((excludeTools ?? []).map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined));
 	list = list.filter((tool) => !excluded.has(tool));
 	// An empty tools list is not a narrowing in ZCode: it can read as "no limit",
@@ -459,6 +464,8 @@ export function resolveZCodeLaunch(input: {
 	toolBudget?: unknown;
 	/** Pi-level `tools` whitelist from the agent frontmatter, mapped per P1. */
 	tools?: readonly string[];
+	/** Optional runner.contextWindow: overrides the selected model's context window so ZCode auto-compacts earlier. */
+	contextWindow?: number;
 	/** Test override for ~/.zcode/agents. */
 	userAgentsDir?: string;
 	/** Test-only executable prefix (e.g. a node wrapper). */
@@ -513,7 +520,15 @@ export function resolveZCodeLaunch(input: {
 				schemaVersion: 1,
 				config: {
 					providerConfigRules: { providerRules: [] },
-					modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+					modelConfigRules: {
+						// runner.contextWindow: the same per-model overlay the retired
+						// wrapper's --context-window wrote into its derived profile; ZCode
+						// derives its auto-compaction threshold from it.
+						providerModelRules: input.contextWindow !== undefined
+							? [{ providerId: selection.providerId, modelId: selection.modelId, config: { properties: { contextWindow: input.contextWindow } } }]
+							: [],
+						manualProviderModelRules: [],
+					},
 					defaultModelSelection: { providerId: selection.providerId, modelId: selection.modelId, ...(selection.reasoningLevel !== undefined ? { options: { reasoningLevel: selection.reasoningLevel } } : {}) },
 				},
 			}, null, "\t"), { encoding: "utf-8", flag: "wx" });

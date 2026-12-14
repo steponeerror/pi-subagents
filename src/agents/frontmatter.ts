@@ -74,17 +74,13 @@ export function parseUnquotedList(raw: string | undefined): string[] | undefined
 }
 
 /**
- * Parse YAML frontmatter from agent/chain files.
- * Handles both flat (key: value) and nested block (key: \n  sub: val) values.
- * Block values are stored as single strings with embedded newlines.
- * The indentation of the block content is preserved relative to the key.
- */
-/**
  * Join a multi-line YAML flow list (the `tools: [` form whose items and closing
  * bracket sit on their own lines) into one logical line, so the line-based
  * parser below sees exactly the shape it already handles for `tools: [a, b]`.
- * A new top-level key stops the join: a value left unclosed there is not a
- * flow list, and its lines must survive untouched.
+ * The value may already carry items (`tools: [read,` — P2-2): any value that
+ * opens a bracket and has not closed it yet is joined. A new top-level key
+ * stops the join: a value left unclosed there is not a flow list, and its
+ * lines must survive untouched.
  */
 function joinFlowListLines(lines: string[]): string[] {
 	const joined: string[] = [];
@@ -92,7 +88,7 @@ function joinFlowListLines(lines: string[]): string[] {
 		const line = lines[index]!;
 		const opener = line.match(/^([\w-]+):\s*(\[.*)$/);
 		const value = opener?.[2]?.trim();
-		if (opener === null || value === undefined || !value.endsWith("[") || value.includes("]")) {
+		if (opener === null || value === undefined || value.includes("]")) {
 			joined.push(line);
 			continue;
 		}
@@ -110,6 +106,12 @@ function joinFlowListLines(lines: string[]): string[] {
 	return joined;
 }
 
+/**
+ * Parse YAML frontmatter from agent/chain files.
+ * Handles both flat (key: value) and nested block (key: \n  sub: val) values.
+ * Block values are stored as single strings with embedded newlines.
+ * The indentation of the block content is preserved relative to the key.
+ */
 export function parseFrontmatter(content: string): { frontmatter: Record<string, string>; body: string } {
 	const frontmatter: Record<string, string> = {};
 	const normalized = content.replace(/\r\n/g, "\n");

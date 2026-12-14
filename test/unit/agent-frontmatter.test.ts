@@ -325,6 +325,10 @@ describe("frontmatter comments", () => {
 		assert.deepEqual(toolsOf("tools: [\n  read,\n  bash\n]"), ["read", "bash"]);
 	});
 
+	it("joins a flow list whose first line already carries items (P2-2)", () => {
+		assert.deepEqual(toolsOf("tools: [read,\n  bash\n]"), ["read", "bash"]);
+	});
+
 	it("keeps # inside quoted list items and block scalars", () => {
 		assert.deepEqual(toolsOf('tools:\n  - "a # b"\n  - bash'), ['"a # b"', "bash"]);
 		assert.deepEqual(parseFrontmatterList(parseFrontmatter('---\ndefaultReads: "notes #1.md"\n---\nbody').frontmatter.defaultReads), ["notes #1.md"]);

@@ -982,6 +982,8 @@ export async function runSingleStepInner(
 				...(step.zcodeOverride ? { override: step.zcodeOverride } : {}),
 				...(step.zcodeUsageBudget ? { usageBudget: step.zcodeUsageBudget } : {}),
 				...(step.tools ? { tools: step.tools } : {}),
+				...(step.runner.strategy ? { strategy: step.runner.strategy } : {}),
+				...(step.runner.contextWindow !== undefined ? { contextWindow: step.runner.contextWindow } : {}),
 				...(step.toolBudget ? { toolBudget: step.toolBudget } : {}),
 				callbacks: {
 					...(ctx.onAttemptStart ? { onAttemptStart: ctx.onAttemptStart } : {}),

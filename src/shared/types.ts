@@ -1786,6 +1786,10 @@ export type AgentRunnerConfig =
 		command: string;
 		args?: string[];
 		promptDelivery?: "stdin";
+		/** ZCode adapters only (rejected for the others at load): overrides the selected model's context window so ZCode auto-compacts earlier. */
+		contextWindow?: number;
+		/** ZCode adapters only (rejected for the others at load): `"driver"` (default) launches the worker profile; `"direct"` runs the prompt in the root session. */
+		strategy?: "driver" | "direct";
 		capabilities?: ExternalCliCapabilityNarrowing;
 	}
 	| {

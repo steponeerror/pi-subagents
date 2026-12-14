@@ -486,6 +486,46 @@ describe("launch surface review fixes", () => {
 	it("refuses wildcard excludeTools entries (P2-5)", () => {
 		assert.throws(() => validateExcludeTools(["Bash*"]), /Invalid ZCode excludeTools entry/);
 	});
+
+	it("refuses an Agent entry in the tools whitelist (P2-1)", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Agent"] }),
+			/cannot include 'Agent'/,
+			"the launcher needs the Agent tool, so the whitelist must not carry it either",
+		);
+	});
+
+	it("drops wildcarded passthrough tool names instead of carrying the star (P2-1)", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Bash*"] }),
+			/maps to no ZCode tools/,
+			"a wildcarded name maps to nothing, so the whitelist fails closed like any other all-unmapped list",
+		);
+	});
+});
+
+describe("contextWindow launch option", () => {
+	it("writes the context-window provider rule into the temporary provider config", () => {
+		const h = launchHarness();
+		const override = resolveZCodeOverride({ model: "GLM-5.4:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, contextWindow: 100_000, userAgentsDir: h.userAgentsDir });
+		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
+		const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { config?: { modelConfigRules?: { providerModelRules?: Array<{ providerId?: string; modelId?: string; config?: { properties?: Record<string, unknown> } }> } } };
+		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, [
+			{ providerId: "account:env", modelId: "GLM-5.4", config: { properties: { contextWindow: 100_000 } } },
+		]);
+	});
+
+	it("leaves the provider model rules empty when contextWindow is not given", () => {
+		const h = launchHarness();
+		const override = resolveZCodeOverride({ model: "GLM-5.4:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
+		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
+		const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { config?: { modelConfigRules?: { providerModelRules?: unknown[] } } };
+		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, []);
+	});
 });
 
 describe("end-to-end launch against the fake zcode (driver)", () => {
