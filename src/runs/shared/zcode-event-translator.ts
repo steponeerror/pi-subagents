@@ -80,9 +80,10 @@ const MAX_SUMMARY_CHARS = 160;
 /** The launcher replies with exactly this token after handing back; never treat it as the report. */
 const LAUNCHER_DONE_PATTERN = /^\s*DONE[\s.!]*$/;
 const QUOTA_RESET_PATTERN = /将在 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) 重置/;
-// No line anchor: the runner feeds stderr in chunks, so the marker may straddle
-// two chunks and the translator keeps a rolling tail to reassemble it.
-const STDERR_QUOTA_PATTERN = /ProviderBusinessError:\s*\[1308\]/;
+// Line-start anchored (the brief's `^`): the handler tests complete lines one
+// by one after splitting the rolling tail, so the anchor survives chunk splits
+// while a mid-line quotation never matches.
+const STDERR_QUOTA_PATTERN = /^ProviderBusinessError:\s*\[1308\]/;
 const STDERR_TAIL_BYTES = 256;
 
 type ToolInputsEntry = { name: string; input: Record<string, unknown> | undefined; summary: string };
@@ -606,11 +607,16 @@ export function createZCodeEventTranslator(input: {
 
 		handleStderrChunk(chunk) {
 			// Reassemble with the previous tail: "ProviderBusinessError:" and "[1308]"
-			// can land in different chunks.
+			// can land in different chunks. Only a line that STARTS with the marker
+			// counts (the brief's `^` anchor): a worker log quoting the marker mid-line
+			// must not kill the run. The tail keeps complete lines plus the final
+			// partial one, so a marker straddling two chunks on one line still matches.
 			const combined = stderrTail + chunk;
-			stderrTail = combined.slice(-STDERR_TAIL_BYTES);
-			if (!STDERR_QUOTA_PATTERN.test(combined)) return undefined;
-			markQuotaExhausted(combined);
+			const lines = combined.split("\n");
+			stderrTail = lines.slice(-1).join("").slice(-STDERR_TAIL_BYTES);
+			const matchedLine = lines.find((line) => STDERR_QUOTA_PATTERN.test(line));
+			if (!matchedLine) return undefined;
+			markQuotaExhausted(matchedLine);
 			return progress("failed", `quota exhausted (1308)${quotaInfo?.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}`);
 		},
 

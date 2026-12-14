@@ -124,6 +124,23 @@ describe("public launch contract preflight", () => {
 		assert.match(unnamed.message, /cannot be checked against an enforced subagent model scope/u);
 	});
 
+	it("validates a ZCode model and level the way the launch does", async () => {
+		const cwd = path.join(tempDir, "zc-repo");
+		fs.mkdirSync(cwd, { recursive: true });
+		writeAgent(path.join(cwd, ".pi", "agents", "zc.md"), `---\nname: zc\ndescription: ZCode agent\nmodel: zai/GLM-5.4\nrunner:\n  type: external-cli\n  adapter: zcode\n  command: zcode\n---\nReview.\n`);
+
+		const overCeiling = await resolveSubagentLaunchContract({ agent: "zc", cwd, thinking: "medium", thinkingCeiling: "low" });
+		assert.equal(overCeiling.ok, false);
+		if (overCeiling.ok) return;
+		assert.equal(overCeiling.code, "thinking_ceiling");
+		assert.match(overCeiling.message, /exceeds configured maximum 'low'/u);
+
+		const invalidLevel = await resolveSubagentLaunchContract({ agent: "zc", cwd, thinking: "turbo" });
+		assert.equal(invalidLevel.ok, false);
+		if (invalidLevel.ok) return;
+		assert.match(invalidLevel.message, /Invalid ZCode thinking level/u);
+	});
+
 	it("resolves models from user settings when the session declined project trust", async () => {
 		const cwd = path.join(tempDir, "untrusted-repo");
 		const agentDir = process.env.PI_CODING_AGENT_DIR!;

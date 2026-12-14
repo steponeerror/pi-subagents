@@ -271,6 +271,18 @@ describe("ZCode event translator", () => {
 			assert.match(h.translator.getImmediateAbortTerminal()?.error ?? "", /2026-12-15 03:30:00/);
 		});
 
+		it("only aborts when the 1308 marker starts a stderr line (P2-4)", () => {
+			const h = createHarness("driver");
+			assert.equal(h.translator.handleStderrChunk(`worker pasted a log mentioning ProviderBusinessError: [1308] ${resetMessage} mid-line`), undefined);
+			assert.equal(h.translator.getImmediateAbortTerminal(), undefined, "a mid-line quotation must not kill the run");
+			// A real marker on its own line — even arriving after unrelated output and
+			// straddling a chunk boundary — still aborts.
+			assert.equal(h.translator.handleStderrChunk("other noise\nProviderBusiness"), undefined);
+			const progress = h.translator.handleStderrChunk(`Error: [1308] quota exhausted, ${resetMessage}`);
+			assert.match(progress?.message ?? "", /1308/);
+			assert.match(h.translator.getImmediateAbortTerminal()?.error ?? "", /2026-12-15 03:30:00/);
+		});
+
 		it("never aborts when a tool result merely quotes 1308", () => {
 			const h = createHarness("driver");
 			h.feed(toolScheduled(CHILD_SESSION, "q1", "Read", { file_path: "/tmp/doc.txt" }));

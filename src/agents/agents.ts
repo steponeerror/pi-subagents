@@ -2200,13 +2200,14 @@ function validateExternalRunnerProfile(frontmatter: Record<string, string>, agen
 	// The code-owned Claude Code adapters accept an explicit model and thinking level:
 	// both are translated into their own argv rather than into a Pi child model.
 	const adapterAcceptsOverrides = runner.type === "external-cli" && isClaudeCodeAdapterId(runner.adapter);
-	// The ZCode adapters additionally accept a only-narrowing excludeTools list, which
-	// the launch turns into --disallowed-tools entries; the launcher's Agent tool is
-	// never excludable, because the driver starts the worker through it.
+	// The ZCode adapters additionally accept a Pi tools whitelist (mapped onto the
+	// ZCode tool names, never widening) and a only-narrowing excludeTools list,
+	// which the launch turns into --disallowed-tools entries; the launcher's Agent
+	// tool is neither excludable nor droppable, because the driver starts the
+	// worker through it.
 	const zcodeAdapter = runner.type === "external-cli" && isZCodeAdapterId(runner.adapter);
-	const zcodeAccepts = (field: string) => field === "model" || field === "thinking" || field === "excludeTools";
 	const unsupported = ["tools", "excludeTools", "allowNestedSubagents", "allowedAgents", "model", "thinking", "extensions", "subagentOnlyExtensions", "mutationTools", "maxSubagentDepth", "skills", "skill", "skillPath", "toolBudget", "permission", "permissions"]
-		.filter((field) => frontmatter[field] !== undefined && !((adapterAcceptsOverrides || zcodeAdapter) && (field === "model" || field === "thinking")) && !(zcodeAdapter && zcodeAccepts(field)));
+		.filter((field) => frontmatter[field] !== undefined && !((adapterAcceptsOverrides || zcodeAdapter) && (field === "model" || field === "thinking")) && !(zcodeAdapter && (field === "excludeTools" || field === "tools")));
 	if (unsupported.length > 0) {
 		throw new Error(`Agent '${agentName}' uses runner.type='${runner.type}' and declares unsupported Pi-only fields: ${unsupported.join(", ")}.`);
 	}

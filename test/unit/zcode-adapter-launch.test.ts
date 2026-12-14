@@ -17,6 +17,7 @@ import {
 	resolveZCodeLaunch,
 	resolveZCodeOverride,
 	toolBudgetUnsupportedError,
+	validateExcludeTools,
 	ZCODE_DIRECT_BASE_DISALLOW,
 	ZCODE_DRIVER_BASE_DISALLOW,
 	ZCODE_READ_ONLY_EXTRA_DISALLOW,
@@ -407,14 +408,16 @@ describe("createZCodeJsonlParser hooks", () => {
 
 	it("routes stderr through the 1308 quota check", () => {
 		const parser = createZCodeJsonlParser({ strategy: "driver" });
-		assert.equal(parser.parseStderr?.("benign"), undefined);
+		assert.equal(parser.parseStderr?.("benign\n"), undefined);
 		assert.ok(parser.parseStderr?.("ProviderBusinessError: [1308] 额度已用尽"));
 		assert.match(parser.getImmediateAbortTerminal?.()?.error ?? "", /1308/);
 	});
 
 	it("matches the 1308 marker across a stderr chunk boundary (P2-8)", () => {
 		const parser = createZCodeJsonlParser({ strategy: "driver" });
-		assert.equal(parser.parseStderr?.("model request failed: ProviderBusinessErro"), undefined, "first chunk alone is not a quota failure");
+		// One line split mid-marker: the rolling tail reassembles it, and the ^
+		// anchor holds because the line itself starts with the marker.
+		assert.equal(parser.parseStderr?.("ProviderBusinessErro"), undefined, "first chunk alone is not a quota failure");
 		assert.ok(parser.parseStderr?.("r: [1308] 额度将在 2026-12-16 05:00:00 重置"));
 		assert.match(parser.getImmediateAbortTerminal?.()?.error ?? "", /1308/);
 	});
@@ -463,20 +466,25 @@ describe("launch surface review fixes", () => {
 		assert.ok(fs.existsSync(path.join(second.temporaryDirectories[0]!, "provider-config.json")), "the stale config is replaced, not an EEXIST failure");
 	});
 
-	it("maps the agent tools whitelist into the worker profile (P1-3)", () => {
+	it("maps the agent tools whitelist into the worker profile, dropping Pi-only names (P1-3)", () => {
 		const h = launchHarness();
 		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
-		assert.match(profile, /tools: \["Read", "Bash", "contact_supervisor", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
-		assert.doesNotMatch(profile, /"Glob"|"Grep"|"TodoWrite"/, "the whitelist never widens to the default set");
+		assert.match(profile, /tools: \["Read", "Bash", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
+		assert.doesNotMatch(profile, /"Glob"|"Grep"|"TodoWrite"|contact_supervisor/, "the whitelist never widens to the default set and Pi-only names are dropped");
 	});
 
-	it("does not fall back to the full toolset when every Pi tool is unmapped (P1-3)", () => {
+	it("fails the launch when the whitelist maps to no ZCode tool (P1-3)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] });
-		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
-		assert.match(profile, /tools: \["contact_supervisor", "RespondToCoordinator"\]/, "an all-unmapped whitelist narrows to the passthrough name instead of the default set");
-		assert.doesNotMatch(profile, /"Read"|"Glob"|"Grep"|"TodoWrite"/, "no fallback to the default set");
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
+			/maps to no ZCode tools/,
+			"an all-unmapped whitelist must fail instead of falling back to the full set or handing ZCode an empty list",
+		);
+	});
+
+	it("refuses wildcard excludeTools entries (P2-5)", () => {
+		assert.throws(() => validateExcludeTools(["Bash*"]), /Invalid ZCode excludeTools entry/);
 	});
 });
 

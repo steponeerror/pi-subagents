@@ -45,9 +45,10 @@ function foldBlock(block: string): string {
 export function parseFrontmatterList(raw: string | undefined): string[] | undefined {
 	if (raw === undefined) return undefined;
 	// YAML flow form: `[a, b]` is the same list as `a, b`. Only the exact surrounding
-	// brackets are stripped, so a block or comma list never loses a real bracket.
+	// brackets are stripped (matching across the newlines of a multi-line flow
+	// list), so a block or comma list never loses a real bracket.
 	const flow = raw.trim();
-	const inner = /^\[.*\]$/.test(flow) ? flow.slice(1, -1) : flow;
+	const inner = /^\[[\s\S]*\]$/.test(flow) ? flow.slice(1, -1) : flow;
 	return inner
 		.split("\n")
 		.flatMap((line) => {
@@ -78,6 +79,37 @@ export function parseUnquotedList(raw: string | undefined): string[] | undefined
  * Block values are stored as single strings with embedded newlines.
  * The indentation of the block content is preserved relative to the key.
  */
+/**
+ * Join a multi-line YAML flow list (the `tools: [` form whose items and closing
+ * bracket sit on their own lines) into one logical line, so the line-based
+ * parser below sees exactly the shape it already handles for `tools: [a, b]`.
+ * A new top-level key stops the join: a value left unclosed there is not a
+ * flow list, and its lines must survive untouched.
+ */
+function joinFlowListLines(lines: string[]): string[] {
+	const joined: string[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index]!;
+		const opener = line.match(/^([\w-]+):\s*(\[.*)$/);
+		const value = opener?.[2]?.trim();
+		if (opener === null || value === undefined || !value.endsWith("[") || value.includes("]")) {
+			joined.push(line);
+			continue;
+		}
+		let merged = value;
+		let closed = merged.includes("]");
+		while (!closed && index + 1 < lines.length) {
+			const next = lines[index + 1]!;
+			if (/^\S/.test(next) && !/^\]/.test(next.trim())) break;
+			index += 1;
+			merged += ` ${next.trim()}`;
+			closed = merged.includes("]");
+		}
+		joined.push(`${opener[1]}: ${merged}`);
+	}
+	return joined;
+}
+
 export function parseFrontmatter(content: string): { frontmatter: Record<string, string>; body: string } {
 	const frontmatter: Record<string, string> = {};
 	const normalized = content.replace(/\r\n/g, "\n");
@@ -94,7 +126,7 @@ export function parseFrontmatter(content: string): { frontmatter: Record<string,
 	const frontmatterBlock = normalized.slice(4, endIndex);
 	const body = normalized.slice(endIndex + 4).trim();
 
-	const lines = frontmatterBlock.split("\n");
+	const lines = joinFlowListLines(frontmatterBlock.split("\n"));
 	let currentKey: string | null = null;
 	let currentBlockLines: string[] | null = null;
 	let currentIndent: number | null = null;

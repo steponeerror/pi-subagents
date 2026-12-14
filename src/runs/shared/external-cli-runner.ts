@@ -365,13 +365,16 @@ export function runExternalCli(input: {
 				pendingLineEphemeral = true;
 				return;
 			}
-			if (pendingLineOversizedAccepted) {
-				if (pendingLineBytes > MAX_SKIPPABLE_LINE_BYTES) failParser(new Error("External CLI parser line exceeded its byte limit."));
-				return;
-			}
+			// Counted right after the ephemeral verdict, so every structured byte —
+			// including a skipped oversized line's continuation — charges the same
+			// 32 MiB budget the pre-hook adapters always paid.
 			parserBytes += chunk.length;
 			if (parserBytes > limits.parserStreamBytes) {
 				failParser(new Error("External CLI parser stream exceeded its byte limit."));
+				return;
+			}
+			if (pendingLineOversizedAccepted) {
+				if (pendingLineBytes > MAX_SKIPPABLE_LINE_BYTES) failParser(new Error("External CLI parser line exceeded its byte limit."));
 				return;
 			}
 			if (pendingLineBytes <= limits.parserLineBytes) {

@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { BUILTIN_AGENT_NAMES } from "../../src/agents/builtin-names.ts";
@@ -283,20 +284,21 @@ describe("ZCode adapter registration and contract", () => {
 		assert.ok((BUILTIN_AGENT_NAMES as readonly string[]).includes("zcode-writer"));
 	});
 
-	it("accepts model, thinking and only-narrowing excludeTools frontmatter on the ZCode adapters", () => {
+	it("accepts model, thinking, tools whitelist and only-narrowing excludeTools frontmatter on the ZCode adapters", () => {
 		const dir = tempDir();
 		const agentsDir = path.join(dir, ".pi", "agents");
 		fs.mkdirSync(agentsDir, { recursive: true });
-		fs.writeFileSync(path.join(agentsDir, "zc-pinned.md"), `---\nname: zc-pinned\ndescription: Pinned ZCode\nmodel: zai/GLM-5.4\nthinking: low\nexcludeTools: [Edit]\nrunner:\n  type: external-cli\n  adapter: zcode\n  command: zcode\n---\nReview.\n`, "utf-8");
+		fs.writeFileSync(path.join(agentsDir, "zc-pinned.md"), `---\nname: zc-pinned\ndescription: Pinned ZCode\nmodel: zai/GLM-5.4\nthinking: low\ntools: [Read, Grep, contact_supervisor]\nexcludeTools: [Edit]\nrunner:\n  type: external-cli\n  adapter: zcode\n  command: zcode\n---\nReview.\n`, "utf-8");
 		fs.writeFileSync(path.join(agentsDir, "zc-bad-tool.md"), `---\nname: zc-bad-tool\ndescription: Bad exclusion\nexcludeTools: [Agent]\nrunner:\n  type: external-cli\n  adapter: zcode\n  command: zcode\n---\nReview.\n`, "utf-8");
 		fs.writeFileSync(path.join(agentsDir, "zc-bad-model.md"), `---\nname: zc-bad-model\ndescription: Bad model field\nmodel: gpt-5\nrunner:\n  type: external-cli\n  adapter: codex-exec\n  command: codex\n---\nReview.\n`, "utf-8");
 		const discovered = discoverAgentsAll(dir);
 		const pinned = discovered.project.find((candidate) => candidate.name === "zc-pinned");
 		assert.equal(pinned?.model, "zai/GLM-5.4");
 		assert.equal(pinned?.thinking, "low");
+		assert.deepEqual(pinned?.tools, ["Read", "Grep", "contact_supervisor"], "the Pi tools whitelist loads for a ZCode runner (P1-2)");
 		assert.deepEqual(pinned?.excludeTools, ["Edit"]);
 		assert.equal(discovered.project.some((candidate) => candidate.name === "zc-bad-tool"), false);
-		assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === "zc-bad-tool")?.error ?? "", /Agent/);
+		assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === "zc-bad-tool")?.error ?? "", /cannot remove 'Agent'/);
 		assert.equal(discovered.project.some((candidate) => candidate.name === "zc-bad-model"), false);
 		assert.match(discovered.agentDiagnostics?.find((diagnostic) => diagnostic.name === "zc-bad-model")?.error ?? "", /declares unsupported Pi-only fields: model/);
 	});
@@ -394,7 +396,8 @@ describe("ZCode dispatch through the step builder", () => {
 			asyncDir: path.join(process.cwd(), ".tmp-zc-dispatch"),
 			maxSubagentDepth: 2,
 		});
-		if ("steps" in outside) return;
+		assert.ok(!("steps" in outside), "an out-of-scope chain step must fail the build");
+		if (!("error" in outside)) return;
 		assert.match(outside.error, /outside the configured subagent model scope/);
 
 		const unnamed = buildAsyncRunnerSteps("zc-scope-none", {
@@ -404,7 +407,8 @@ describe("ZCode dispatch through the step builder", () => {
 			asyncDir: path.join(process.cwd(), ".tmp-zc-dispatch"),
 			maxSubagentDepth: 2,
 		});
-		if ("steps" in unnamed) return;
+		assert.ok(!("steps" in unnamed), "an unnamed model must fail the build under an enforced scope");
+		if (!("error" in unnamed)) return;
 		assert.match(unnamed.error, /cannot be checked against an enforced subagent model scope/);
 	});
 
@@ -418,9 +422,10 @@ describe("ZCode single-launch dispatch", () => {
 	installAsyncExecutionHooks();
 	const asyncOnly = {};
 
-	it("carries a model override through a real launch into the provider config", asyncOnly, async () => {
+	it("carries a model override through a real launch, records progress, and cleans its temporaries", asyncOnly, async () => {
 		const dir = tempDir("zc-e2e-");
 		const evidence = path.join(dir, "argv.jsonl");
+		const fixturePath = fileURLToPath(new URL("../../test/fixtures/zcode/driver-smoke.jsonl", import.meta.url));
 		const command = writeFakeZcode(path.join(dir, "bin"), `
 			const fsMod = require("node:fs");
 			const configPath = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
@@ -428,11 +433,14 @@ describe("ZCode single-launch dispatch", () => {
 				argv: process.argv.slice(1),
 				providerConfig: configPath ? fsMod.readFileSync(configPath, "utf-8") : null,
 			}) + "\\n");
-			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ stdin: stdin.slice(0, 200) }) + "\\n");
-			process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: "sess_root", payload: {} }) + "\\n");
-			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
+			for (const line of fsMod.readFileSync(${JSON.stringify(fixturePath)}, "utf-8").split("\\n")) {
+				if (line.trim()) process.stdout.write(line + "\\n");
+			}
 			process.exit(0);
 		`);
+		const zcodeAgentsDir = path.join(os.homedir(), ".zcode", "agents");
+		const listWorkers = (): string[] => { try { return fs.readdirSync(zcodeAgentsDir).filter((name) => /^pislim-.*\.md$/.test(name)); } catch { return []; } };
+		const workersBefore = listWorkers();
 		const id = `zc-dispatch-single-${Date.now().toString(36)}`;
 		const launched = executeAsyncSingle(id, {
 			agent: "zc",
@@ -440,11 +448,13 @@ describe("ZCode single-launch dispatch", () => {
 			modelOverride: "zai/GLM-5.4:high",
 			agentConfig: makeAgent("zc", { runner: { type: "external-cli", adapter: "zcode", command } } as never),
 			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-cwd-"), currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
 			shareEnabled: false,
 		});
 		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
-		await waitForAsyncResultFile(id, 15_000);
+		const resultPath = await waitForAsyncResultFile(id, 15_000);
+		const result = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { success?: boolean; results?: Array<{ output?: string; error?: string; artifactPaths?: { metadataPath?: string; transcriptPath?: string } }> };
 
 		const records = fs.existsSync(evidence)
 			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv?: string[]; providerConfig?: string | null })
@@ -461,9 +471,40 @@ describe("ZCode single-launch dispatch", () => {
 			options: { reasoningLevel: "high" },
 		});
 
-		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number }> };
+		assert.ok((result.results?.[0]?.output ?? "").trim().length > 0, `reply must be non-empty, got: ${result.results?.[0]?.error ?? ""}`);
+
+		// status.json carries the parser progress the whole way (brief §3.2).
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number; progressText?: string; transcriptPath?: string }> };
 		const step = status.steps?.[0];
-		assert.equal(step?.externalProcess?.externalSessionId, "sess_root");
-		assert.equal(step?.tokens?.total, 15);
+		assert.match(step?.externalProcess?.externalSessionId ?? "", /^sess_/, `externalSessionId missing, step: ${JSON.stringify({ toolCount: step?.toolCount, progressText: step?.progressText })}`);
+		assert.equal(step?.tokens?.total, 33820, "root and child usage must merge without double-counting");
+		assert.equal((step?.toolCount ?? 0) >= 1, true, `toolCount missing, step: ${JSON.stringify({ toolCount: step?.toolCount, progressText: step?.progressText })}`);
+		assert.ok((step?.progressText ?? "").length > 0, "progressText must survive to status.json");
+
+		// The transcript holds the structured tool and message events (brief §3.2).
+		const transcriptPath = step?.transcriptPath ?? result.results?.[0]?.artifactPaths?.transcriptPath;
+		assert.ok(transcriptPath, "a zcode step must record its transcript path");
+		const transcript = fs.readFileSync(transcriptPath!, "utf-8");
+		assert.ok(transcript.includes("tool_execution_start"), "transcript misses tool_execution_start");
+		assert.ok(transcript.includes("tool_execution_end"), "transcript misses tool_execution_end");
+		assert.ok(transcript.includes('"role":"toolResult"'), "transcript misses a toolResult message");
+		assert.ok(transcript.includes('"role":"assistant"'), "transcript misses an assistant message");
+
+		// metadata.json carries the ZCode usage buckets (brief §2.2 #11).
+		const metadataPath = result.results?.[0]?.artifactPaths?.metadataPath;
+		assert.ok(metadataPath, "metadata artifact path missing");
+		const metadata = JSON.parse(fs.readFileSync(metadataPath!, "utf-8")) as { zcodeUsage?: { total?: { totalTokens?: number } } };
+		assert.equal(metadata.zcodeUsage?.total?.totalTokens, 33820, "metadata.json must carry the zcodeUsage buckets");
+
+		// P1-1: the temporary driver profile and provider-config directory are gone.
+		let workersLeft = listWorkers().filter((name) => !workersBefore.includes(name));
+		for (let waited = 0; waited < 10_000 && workersLeft.length > 0; waited += 500) {
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			workersLeft = listWorkers().filter((name) => !workersBefore.includes(name));
+		}
+		assert.deepEqual(workersLeft, [], "temporary pislim worker profile was not removed");
+		const runDir = path.join(ASYNC_DIR, id);
+		const leftoverTmp = fs.existsSync(runDir) ? fs.readdirSync(runDir).filter((name) => name.endsWith(".zcode-tmp")) : [];
+		assert.deepEqual(leftoverTmp, [], "temporary provider-config directory was not removed");
 	});
 });

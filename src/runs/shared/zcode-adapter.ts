@@ -78,16 +78,20 @@ const PI_TOOL_TO_ZCODE: Record<string, string> = {
 
 /**
  * Map one Pi `tools` entry to its ZCode tool name. ZCode-style names pass
- * through; names with no ZCode counterpart (e.g. `contact_supervisor`) are
- * dropped, so the mapping can never widen a whitelist.
+ * through; names with no ZCode counterpart are dropped, so the mapping can
+ * never widen a whitelist.
  */
 export function mapPiToolToZCode(toolName: string): string | undefined {
 	const key = toolName.trim().toLowerCase();
+	if (PI_TOOLS_WITHOUT_ZCODE.has(key)) return undefined;
 	// Own properties only: prototype keys like "constructor" would stringify a function into argv.
 	const zcodeName = Object.hasOwn(PI_TOOL_TO_ZCODE, key) ? PI_TOOL_TO_ZCODE[key] : undefined;
 	if (zcodeName) return zcodeName;
 	return /^[A-Za-z0-9_:.*-]+$/.test(toolName) && toolName.trim().length > 0 ? toolName.trim() : undefined;
 }
+
+/** Pi-side tool names with no ZCode counterpart; the mapping drops them. */
+const PI_TOOLS_WITHOUT_ZCODE: ReadonlySet<string> = new Set(["contact_supervisor"]);
 
 /** P1 defaults: the read-only built-in, and the writer built-in adding Bash/Edit/Write. */
 const ZCODE_READ_ONLY_TOOLS = ["Read", "Glob", "Grep", "TodoWrite", "TodoRead", "mcp__codegraph__codegraph_explore"] as const;
@@ -321,6 +325,10 @@ function resolveWorkerTools(adapter: ZCodeAdapterId, tools: readonly string[] | 
 		: [...(adapter === ZCODE_ADAPTER_ID ? ZCODE_READ_ONLY_TOOLS : ZCODE_WRITER_TOOLS)];
 	const excluded = new Set((excludeTools ?? []).map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined));
 	list = list.filter((tool) => !excluded.has(tool));
+	// An empty tools list is not a narrowing in ZCode: it can read as "no limit",
+	// and a whitelist that maps to nothing is a configuration error, not a
+	// license to fall back to the full default set.
+	if (list.length === 0) throw new Error("The Pi tools allowlist maps to no ZCode tools; name at least one ZCode tool (e.g. Read, Grep) or clear the whitelist.");
 	if (!list.includes("RespondToCoordinator")) list.push("RespondToCoordinator");
 	return list;
 }

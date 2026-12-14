@@ -880,6 +880,8 @@ export async function runSingleStepInner(
 			runner?: ExternalCliRunnerStatus | ExternalJobRunnerStatus;
 			externalProcess?: ExternalProcessStatus;
 			externalJob?: ExternalJobStatus;
+			/** ZCode-only usage buckets, persisted next to the merged Pi-shaped usage. */
+			zcodeUsage?: import("../shared/zcode-event-translator.ts").ZCodeUsageSummary;
 		},
 	) => {
 		try { fs.writeFileSync(ctx.outputFile, external.output, "utf-8"); } catch { /* Observability output is best-effort. */ }
@@ -1018,6 +1020,11 @@ export async function runSingleStepInner(
 			finalOutputPath: adapterLaunch?.finalOutputPath,
 			promptFilePath: adapterLaunch?.promptFilePath,
 			temporaryDirectories: adapterLaunch?.temporaryDirectories,
+			// The ZCode adapter creates its own scratch config directory and driver
+			// worker profile during launch resolution, so the runner must remove both
+			// after the run regardless of who created them.
+			temporaryFiles: zcodeLaunch?.temporaryFiles,
+			temporaryDirectoriesOwned: zcodeLaunch?.temporaryDirectoriesOwned,
 			registerTimeout: ctx.registerTimeout,
 			registerStop: ctx.registerStop,
 			timeoutMessage: ctx.timeoutMessage,
@@ -1031,12 +1038,12 @@ export async function runSingleStepInner(
 		const ran = await runExternalCli(preparedExternal.input);
 		const externalProcess = preparedExternal.decorateProcess(ran.externalProcess);
 		const external = step.machine ? decorateHerdrMachineResult(ran, step.machine, step.runner.adapter) : ran;
-		const settled = settleExternalOutput(external, outputSnapshot, { runner, externalProcess });
 		// The ZCode parser owns the authoritative usage and session ids; every other
 		// adapter leaves both undefined and the pre-existing result shape stands.
 		const zcodeParser: ZCodeJsonlParser | undefined = zcodeLaunch?.parser;
 		const zcodeUsage = zcodeParser?.getUsage();
 		const zcodeExternalSessionId = zcodeParser?.getExternalSessionId();
+		const settled = settleExternalOutput(external, outputSnapshot, { runner, externalProcess, ...(zcodeUsage ? { zcodeUsage } : {}) });
 		return omitUndefinedProperties({
 			agent: step.agent,
 			...(childSessionName ? { sessionName: childSessionName } : {}),
@@ -1063,10 +1070,11 @@ export async function runSingleStepInner(
 				},
 			} : {}),
 			...(zcodeUsage ? { zcodeUsage } : {}),
-			...(zcodeExternalSessionId && !externalProcess.externalSessionId ? { externalProcess: { ...externalProcess, externalSessionId: zcodeExternalSessionId } } : {}),
-			...(transcriptWriter ? { transcriptPath: artifactPaths?.transcriptPath, ...(transcriptWriter.getError() ? { transcriptError: transcriptWriter.getError() } : {}) } : {}),
+			// Only the ZCode parser writes structured transcript events, so only its
+			// steps expose a transcript path (other adapters would point at an empty file).
+			...(zcodeLaunch && transcriptWriter ? { transcriptPath: artifactPaths?.transcriptPath, ...(transcriptWriter.getError() ? { transcriptError: transcriptWriter.getError() } : {}) } : {}),
 			runner,
-			externalProcess: externalProcess,
+			externalProcess: zcodeExternalSessionId && !externalProcess.externalSessionId ? { ...externalProcess, externalSessionId: zcodeExternalSessionId } : externalProcess,
 		});
 	}
 

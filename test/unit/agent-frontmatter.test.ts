@@ -321,6 +321,10 @@ describe("frontmatter comments", () => {
 		assert.deepEqual(toolsOf("tools:\n  - read\n  # note, more\n  - bash"), ["read", "bash"]);
 	});
 
+	it("strips the brackets of a multi-line YAML flow list (P2-9)", () => {
+		assert.deepEqual(toolsOf("tools: [\n  read,\n  bash\n]"), ["read", "bash"]);
+	});
+
 	it("keeps # inside quoted list items and block scalars", () => {
 		assert.deepEqual(toolsOf('tools:\n  - "a # b"\n  - bash'), ['"a # b"', "bash"]);
 		assert.deepEqual(parseFrontmatterList(parseFrontmatter('---\ndefaultReads: "notes #1.md"\n---\nbody').frontmatter.defaultReads), ["notes #1.md"]);
