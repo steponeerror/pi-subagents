@@ -15,6 +15,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { splitKnownThinkingSuffix, THINKING_LEVELS, type ThinkingLevel } from "../../shared/model-info.ts";
+
+/** `splitKnownThinkingSuffix` returns "" when no level suffix is present; normalize that to undefined. */
+function suffixLevel(suffix: string): string | undefined {
+	return suffix ? suffix.slice(1) : undefined;
+}
 import { assertThinkingWithinCeiling } from "../../shared/thinking-ceiling.ts";
 import { checkModelScope, type ResolvedModelScope } from "./model-scope.ts";
 import type { ExternalCliParser, ExternalCliParserProgress, ExternalCliParserTerminal } from "./external-cli-runner.ts";
@@ -208,7 +213,7 @@ export function resolveZCodeOverride(input: {
 		if (split.baseModel) {
 			// A full launch model with an optional suffix wins outright.
 			baseModel = split.baseModel;
-			piLevel = split.thinkingSuffix?.slice(1);
+			piLevel = suffixLevel(split.thinkingSuffix);
 		} else if (split.thinkingSuffix) {
 			// A bare level rides on the agent's own model.
 			piLevel = split.thinkingSuffix.slice(1);
@@ -219,7 +224,7 @@ export function resolveZCodeOverride(input: {
 	} else if (pinnedModel !== undefined) {
 		const split = splitKnownThinkingSuffix(pinnedModel);
 		baseModel = split.baseModel;
-		piLevel = split.thinkingSuffix?.slice(1);
+		piLevel = suffixLevel(split.thinkingSuffix);
 	}
 	if (input.thinking !== undefined) {
 		const thinking = input.thinking.trim();

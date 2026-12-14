@@ -19,18 +19,10 @@ import { formatHerdrMachineRunnerUnsupported } from "../../src/runs/shared/herdr
 import { mapPiToolToZCode, resolveZCodeLaunch, resolveZCodeOverride, type ZCodeOverride } from "../../src/runs/shared/zcode-adapter.ts";
 import { runExternalCli } from "../../src/runs/shared/external-cli-runner.ts";
 import { clearExternalCliPreflightCacheForTests } from "../../src/runs/shared/external-cli-preflight.ts";
+import { buildAsyncRunnerSteps } from "../../src/runs/background/async-execution.ts";
+import { ASYNC_DIR, executeAsyncSingle, installAsyncExecutionHooks, readStatus, waitForAsyncResultFile } from "../support/async-execution-fixture.ts";
 import { writeNodeCommand } from "../support/node-command.ts";
 import type { AgentConfig } from "../../src/agents/agents.ts";
-
-// The dispatch seams live in async-execution, whose import graph needs the pi
-// packages and typebox. Those are optional in this environment, so both the
-// step-builder and the end-to-end fixture are loaded defensively and the tests
-// they gate skip instead of failing the file (the fixture itself throws at load
-// time when the packages are missing).
-type AsyncExecutionModule = typeof import("../../src/runs/background/async-execution.ts");
-type AsyncExecutionFixture = typeof import("../support/async-execution-fixture.ts");
-const asyncExecution: AsyncExecutionModule | null = await import("../../src/runs/background/async-execution.ts").catch(() => null);
-const fixture: AsyncExecutionFixture | null = await import("../support/async-execution-fixture.ts").catch(() => null);
 
 /** A local stand-in for the fixture's makeAgent: no pi-package imports. */
 function makeAgent(name: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -310,7 +302,7 @@ describe("ZCode adapter registration and contract", () => {
 	});
 });
 
-type BuiltSteps = ReturnType<AsyncExecutionModule["buildAsyncRunnerSteps"]>;
+type BuiltSteps = ReturnType<typeof buildAsyncRunnerSteps>;
 
 function zcAgent(name: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
 	return {
@@ -336,10 +328,10 @@ const buildCtx = {
 	modelScope: undefined,
 };
 
-type BuildParams = Parameters<AsyncExecutionModule["buildAsyncRunnerSteps"]>[1];
+type BuildParams = Parameters<typeof buildAsyncRunnerSteps>[1];
 
 function build(chain: BuildParams["chain"], agents: AgentConfig[], overrides: Partial<BuildParams> = {}) {
-	return asyncExecution!.buildAsyncRunnerSteps("zc-dispatch", {
+	return buildAsyncRunnerSteps("zc-dispatch", {
 		chain,
 		agents,
 		ctx: buildCtx as BuildParams["ctx"],
@@ -354,8 +346,7 @@ function firstZcodeOverride(built: BuiltSteps): ZCodeOverride | undefined {
 	return (built.steps[0] as { zcodeOverride?: ZCodeOverride } | undefined)?.zcodeOverride;
 }
 
-describe("ZCode dispatch through the step builder", { skip: !asyncExecution ? "async-execution module unavailable" : undefined }, () => {
-	const { buildAsyncRunnerSteps } = asyncExecution!;
+describe("ZCode dispatch through the step builder", () => {
 	it("carries a chain-step model suffix into the override", () => {
 		const built = build([{ agent: "zc", task: "Review", model: "zai/GLM-5.4:high" }], [zcAgent("zc")]);
 		const override = firstZcodeOverride(built);
@@ -396,7 +387,7 @@ describe("ZCode dispatch through the step builder", { skip: !asyncExecution ? "a
 
 	it("fails closed on an enforced model scope for a chain step", () => {
 		const scoped = { ...buildCtx, modelScope: { enforce: true, allow: ["anthropic/claude-opus-4-5"] } };
-		const outside = asyncExecution!.buildAsyncRunnerSteps("zc-scope-out", {
+		const outside = buildAsyncRunnerSteps("zc-scope-out", {
 			chain: [{ agent: "zc", task: "Review", model: "zai/GLM-5.4:high" }],
 			agents: [zcAgent("zc")],
 			ctx: scoped as BuildParams["ctx"],
@@ -406,7 +397,7 @@ describe("ZCode dispatch through the step builder", { skip: !asyncExecution ? "a
 		if ("steps" in outside) return;
 		assert.match(outside.error, /outside the configured subagent model scope/);
 
-		const unnamed = asyncExecution!.buildAsyncRunnerSteps("zc-scope-none", {
+		const unnamed = buildAsyncRunnerSteps("zc-scope-none", {
 			chain: [{ agent: "zc", task: "Review" }],
 			agents: [zcAgent("zc")],
 			ctx: scoped as BuildParams["ctx"],
@@ -423,8 +414,7 @@ describe("ZCode dispatch through the step builder", { skip: !asyncExecution ? "a
 	});
 });
 
-describe("ZCode single-launch dispatch", { skip: !fixture ? "async-execution fixture unavailable" : undefined }, () => {
-	const { executeAsyncSingle, installAsyncExecutionHooks, waitForAsyncResultFile, readStatus } = fixture!;
+describe("ZCode single-launch dispatch", () => {
 	installAsyncExecutionHooks();
 	const asyncOnly = {};
 
@@ -437,10 +427,10 @@ describe("ZCode single-launch dispatch", { skip: !fixture ? "async-execution fix
 			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({
 				argv: process.argv.slice(1),
 				providerConfig: configPath ? fsMod.readFileSync(configPath, "utf-8") : null,
-			}) + "\n");
-			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ stdin: stdin.slice(0, 200) }) + "\n");
-			process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: "sess_root", payload: {} }) + "\n");
-			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: { inputTokens: 10, outputTokens: 5 } }) + "\n");
+			}) + "\\n");
+			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ stdin: stdin.slice(0, 200) }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: "sess_root", payload: {} }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
 			process.exit(0);
 		`);
 		const id = `zc-dispatch-single-${Date.now().toString(36)}`;
@@ -471,7 +461,7 @@ describe("ZCode single-launch dispatch", { skip: !fixture ? "async-execution fix
 			options: { reasoningLevel: "high" },
 		});
 
-		const status = readStatus(id) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number }> };
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number }> };
 		const step = status.steps?.[0];
 		assert.equal(step?.externalProcess?.externalSessionId, "sess_root");
 		assert.equal(step?.tokens?.total, 15);
