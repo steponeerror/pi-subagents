@@ -389,6 +389,38 @@ describe("async run status inspection", () => {
 		}
 	});
 
+	it("renders the ZCode resume hint once the adapter declares resume support", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-zcode-resume-"));
+		try {
+			const asyncRoot = path.join(root, "runs");
+			const asyncDir = path.join(asyncRoot, "run-zcode-resume-hint");
+			fs.mkdirSync(asyncDir, { recursive: true });
+			fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
+				runId: "run-zcode-resume-hint",
+				mode: "single",
+				state: "complete",
+				startedAt: 100,
+				lastUpdate: 200,
+				steps: [{
+					agent: "zcode",
+					status: "complete",
+					runner: { type: "external-cli", adapter: { id: "zcode", version: 1, executionMode: "one-shot-prompt-file" }, command: "zcode", args: [], promptDelivery: "prompt-file" },
+				}],
+			}, null, 2), "utf-8");
+
+			const result = inspectSubagentStatus({ id: "run-zcode-resume-hint" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") });
+
+			const text = textContent(result);
+			assert.equal(result.isError, undefined);
+			assert.match(text, /Adapter: zcode v1 \(one-shot-prompt-file\)/);
+			assert.match(text, /resume=true/);
+			assert.match(text, /Follow-up: subagent_resume\(\{id:"run-zcode-resume-hint", message:"\.\.\.", index:0\}\)/);
+			assert.doesNotMatch(text, /Unsupported resume/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("labels external-cli safety as the adapter profile, not a measurement", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-safety-"));
 		try {

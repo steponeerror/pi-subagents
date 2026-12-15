@@ -691,9 +691,13 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 							else if ("authentication" in runner.safety) lines.push(`${safetyLabel} access=${runner.safety.access}, auth=${runner.safety.authentication}, permission=${runner.safety.permissionMode}, tools=${runner.safety.tools}, mcp=${runner.safety.mcp}, settings=${runner.safety.settingSources}, settingsTrust=${runner.safety.userSettingsTrust}, persistence=${runner.safety.sessionPersistence}`);
 							else lines.push(`${safetyLabel} access=read-only, permission=${runner.safety.permissionMode}, tools=${runner.safety.tools}, mcp=${runner.safety.mcp}, settings=${runner.safety.settingSources}, persistence=${runner.safety.sessionPersistence}`);
 						}
-						lines.push(`  Capabilities: stop=${runner.capabilities.stop}, steer=false, resume=false, structuredOutput=false, toolEvents=false, supervisor=unsupported, forkContext=false, extensionBindings=false`);
+						lines.push(`  Capabilities: stop=${runner.capabilities.stop}, steer=false, resume=${runner.capabilities.resume}, structuredOutput=false, toolEvents=false, supervisor=unsupported, forkContext=false, extensionBindings=false`);
 						lines.push(`  Unsupported steer: ${runner.unsupportedReasons.steer}`);
-						lines.push(`  Unsupported resume: ${runner.nonResumableReason}`);
+						if (runner.capabilities.resume === true) {
+							if (step.status === "complete" || step.status === "completed") lines.push(`  Follow-up: ${toolCall("subagent_resume", { id: status.runId, message: "...", index })}`);
+						} else {
+							lines.push(`  Unsupported resume: ${runner.nonResumableReason}`);
+						}
 						lines.push(`  Unsupported supervisor: ${runner.unsupportedReasons.supervisor}`);
 						lines.push(`  Context handoff: fresh only (${runner.unsupportedReasons.forkContext})`);
 					} else {

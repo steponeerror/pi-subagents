@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { listAsyncRuns, type AsyncRunSummary } from "./async-status.ts";
 import { readAsyncRecoveryDescriptor } from "./async-resume.ts";
+import { normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
 import type { TokenUsage } from "../../shared/types.ts";
 import { toolCall } from "../../shared/tool-call.ts";
 import { parallelHandoffPath, resolveRetainedWorktreeCwd } from "../shared/parallel-handoff.ts";
@@ -53,7 +54,14 @@ function retainedSessionFile(sessionFile: string | undefined): RetainedChildResu
 
 function childResumability(run: AsyncRunSummary, step: AsyncRunSummary["steps"][number]): RetainedChildResumability {
 	if (run.state === "stopped" || step.status === "stopped") return { state: "not-resumable", reason: "stopped run" };
-	if (step.runner?.type === "external-cli" || step.runner?.type === "external-job") return { state: "not-resumable", reason: "external runner" };
+	if (step.runner?.type === "external-job") return { state: "not-resumable", reason: "external runner" };
+	if (step.runner?.type === "external-cli") {
+		const runner = normalizeExternalCliRunnerStatus(step.runner);
+		if (!runner || runner.capabilities.resume !== true) return { state: "not-resumable", reason: "external runner" };
+		if (!step.externalProcess?.externalSessionId) return { state: "not-resumable", reason: "no recorded external session id" };
+		// A resume-capable adapter (zcode) keeps going: the session-file, recovery-descriptor,
+		// and cwd checks below decide, exactly as for a native child.
+	}
 	const session = retainedSessionFile(step.sessionFile ?? run.sessionFile);
 	if (session.state === "not-resumable") return session;
 	let recoveryDescriptor: ReturnType<typeof readAsyncRecoveryDescriptor>;

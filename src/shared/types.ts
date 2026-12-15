@@ -1875,7 +1875,8 @@ export interface ExternalCliMachineStatus extends HerdrMachineReference {
 export interface ExternalCliCapabilities {
 	stop: true;
 	steer: false;
-	resume: false;
+	/** Only the adapters whose CLI persists a durable session (`zcode`) carry `true`; the rest keep `false` plus `nonResumableReason`. */
+	resume: boolean;
 	structuredOutput: false;
 	toolEvents: false;
 	supervisor: "unsupported";
@@ -1893,7 +1894,8 @@ export interface ExternalCliReceiptMetadata {
 	outputArtifacts?: { stdoutPath?: string; stderrPath?: string; finalOutputPath?: string };
 	handoff: { mode: "fresh" };
 	supervisor: { mode: "unsupported"; reason: string };
-	nonResumableReason: string;
+	/** Recorded only when the adapter cannot resume; a resumable adapter omits it. */
+	nonResumableReason?: string;
 }
 
 export type ExternalCliProfileSafety =
@@ -1904,8 +1906,8 @@ export type ExternalCliProfileSafety =
 	| { access: "workspace-write"; authentication: "existing-cli-required"; permissionMode: "acceptEdits"; tools: "Read,Write,Edit,Glob,Grep"; mcp: "empty-strict"; settingSources: "user"; userSettingsTrust: "required"; sessionPersistence: false }
 	| { access: "read-only"; authentication: "cursor-api-key-or-existing-login"; mode: "ask"; sandbox: "enabled"; workspaceTrust: "existing-required"; sessionReuse: false }
 	| { access: "workspace-write"; authentication: "cursor-api-key-or-existing-login"; mode: "print"; sandbox: "enabled"; workspaceTrust: "existing-required"; sessionReuse: false }
-	| { access: "read-only"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: false; disallowedTools: "Write,Edit,Bash"; ephemeralWorkerProfile: true }
-	| { access: "workspace-write"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: false; disallowedTools: ""; ephemeralWorkerProfile: true };
+	| { access: "read-only"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: boolean; disallowedTools: "Write,Edit,Bash"; ephemeralWorkerProfile: true }
+	| { access: "workspace-write"; authentication: "existing-cli-required"; mode: "yolo"; sandbox: "disabled"; workspaceTrust: "not-modeled"; sessionReuse: boolean; disallowedTools: ""; ephemeralWorkerProfile: true };
 
 export interface ExternalCliSafetySource {
 	measured: false;
@@ -1923,7 +1925,8 @@ export interface ExternalCliRunnerStatus {
 	safetySource?: ExternalCliSafetySource;
 	capabilities: ExternalCliCapabilities;
 	unsupportedReasons: Record<Exclude<keyof ExternalCliCapabilities, "stop">, string>;
-	nonResumableReason: string;
+	/** Recorded only when `capabilities.resume` is not `true`. */
+	nonResumableReason?: string;
 	machine?: HerdrMachineReference;
 }
 

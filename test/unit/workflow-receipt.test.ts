@@ -363,6 +363,33 @@ describe("workflow receipts", () => {
 		assert.throws(() => readWorkflowReceipt(asyncRoot, "workflow-external-bad"), /externalAdapter has unsupported fields: rawOutput/);
 	});
 
+	it("reads a resumable ZCode receipt that carries no nonResumableReason", () => {
+		const asyncRoot = tempRoot();
+		const asyncDir = path.join(asyncRoot, "workflow-zcode-resumable");
+		fs.mkdirSync(asyncDir, { recursive: true });
+		const runner = resolveExternalCliRunnerStatus({ adapter: "zcode", command: "zcode" });
+		const externalAdapter = externalCliReceiptMetadata({ runner });
+		fs.writeFileSync(path.join(asyncDir, "workflow-receipt.json"), JSON.stringify({
+			version: 1,
+			workflowRunId: "workflow-zcode-resumable",
+			state: "complete",
+			createdAt: 10,
+			entries: {
+				advisor: {
+					key: "advisor",
+					latestRunId: "run-advisor",
+					resumability: { state: "resumable", sessionPath: "/tmp/child-advisor.jsonl" },
+					continuation: { runIds: ["run-advisor"] },
+					externalAdapter,
+				},
+			},
+		}));
+
+		const receipt = readWorkflowReceipt(asyncRoot, "workflow-zcode-resumable");
+		assert.equal(receipt.entries.advisor?.externalAdapter?.capabilities.resume, true);
+		assert.equal(receipt.entries.advisor?.externalAdapter?.nonResumableReason, undefined);
+	});
+
 	it("writes and resolves one exact terminal receipt", () => {
 		const asyncRoot = tempRoot();
 		const asyncDir = path.join(asyncRoot, "workflow-1");

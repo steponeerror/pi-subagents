@@ -16,6 +16,8 @@ interface WriteRunOptions {
 	stepStatus?: "complete" | "completed" | "failed" | "paused" | "stopped";
 	sessionFile?: "present" | "missing" | "omitted";
 	runner?: "external-cli" | "external-job";
+	adapter?: "zcode";
+	externalSessionId?: string;
 	recoveryDescriptor?: "present" | "missing" | "invalid";
 	recoverySourceRunId?: string;
 	recoveryAgent?: string;
@@ -48,8 +50,10 @@ function writeRetainedRun(root: string, index: number, options: WriteRunOptions 
 			status: stepStatus,
 			description: `  Task ${index}  with   spacing ${"x".repeat(140)}  `,
 			endedAt: 1_000 + index,
-			...(options.runner === "external-cli" ? { runner: { type: "external-cli", command: "codex", args: [], promptDelivery: "stdin", capabilities: { stop: true, steer: false, resume: false, structuredOutput: false, toolEvents: false } } } : {}),
+			...(options.runner === "external-cli" && options.adapter !== "zcode" ? { runner: { type: "external-cli", command: "codex", args: [], promptDelivery: "stdin", capabilities: { stop: true, steer: false, resume: false, structuredOutput: false, toolEvents: false } } } : {}),
 			...(options.runner === "external-job" ? { runner: { type: "external-job", provider: "surf-oracle", options: {}, capabilities: { stop: false, steer: false, resume: false, structuredOutput: false, toolEvents: false } } } : {}),
+			...(options.runner === "external-cli" && options.adapter === "zcode" ? { runner: { type: "external-cli", adapter: { id: "zcode", version: 1, executionMode: "one-shot-prompt-file" }, command: "zcode", args: [], promptDelivery: "prompt-file", capabilities: { stop: true, steer: false, resume: true, structuredOutput: false, toolEvents: false } } } : {}),
+			...(options.externalSessionId ? { externalProcess: { externalSessionId: options.externalSessionId } } : {}),
 			...(options.sessionFile === "omitted" ? {} : { sessionFile }),
 			tokens: { input: index, output: index + 1, total: index * 2 + 1 },
 		}],
@@ -146,6 +150,26 @@ describe("retained child roster", () => {
 			assert.equal(formatted.match(/^- child-/gm)?.length, 10);
 			assert.match(formatted, /resume: subagent_resume\(\{id:"child-0"/);
 			assert.doesNotMatch(formatted, /No resumable retained child is listed/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("resumes a retained ZCode child with a recorded session id and refuses one without", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retained-children-"));
+		try {
+			writeRetainedRun(root, 0, { runner: "external-cli", adapter: "zcode", externalSessionId: "sess_zcode_child" });
+			writeRetainedRun(root, 1, { runner: "external-cli", adapter: "zcode" });
+
+			const children = listRetainedChildren(path.join(root, "runs"), "parent-a");
+			const formatted = formatRetainedChildren(children);
+
+			assert.deepEqual(children.map((child) => child.runId), ["child-1", "child-0"]);
+			assert.equal(children[1]?.resumability.state, "resumable");
+			assert.match(formatted, /resume: subagent_resume\(\{id:"child-0", message:"\.\.\."\}\)/);
+			const withoutSession = children.find((child) => child.runId === "child-1");
+			assert.equal(withoutSession?.resumability.state, "not-resumable");
+			assert.match(withoutSession?.resumability.reason ?? "", /no recorded external session id/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

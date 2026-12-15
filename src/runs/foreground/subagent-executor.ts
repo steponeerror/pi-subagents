@@ -1882,10 +1882,11 @@ function externalRunnerControlError(asyncDir: string, action: "steer" | "resume"
 	const status = readStatus(asyncDir);
 	if (!status?.steps?.length || !status.steps.every((step) => step.runner?.type === "external-cli" || step.runner?.type === "external-job")) return undefined;
 	const externalCli = normalizeExternalCliRunnerStatus(status.steps.find((step) => step.runner?.type === "external-cli")?.runner);
+	if (action === "resume" && externalCli?.capabilities.resume === true) return undefined;
 	const message = externalCli
 		? action === "steer"
 			? `External adapter '${externalCli.adapter.id}' does not support runs.steer: ${externalCli.unsupportedReasons.steer}`
-			: `External adapter '${externalCli.adapter.id}' cannot resume: ${externalCli.nonResumableReason}`
+			: `External adapter '${externalCli.adapter.id}' cannot resume: ${externalCli.nonResumableReason ?? "the adapter declares no resume support"}`
 		: action === "steer"
 			? "External runners do not accept live steer messages."
 			: "External runners do not persist Pi sessions and cannot be resumed.";
@@ -2039,7 +2040,7 @@ export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget
 	if (target.runner?.type !== "external-cli") return "External runners do not persist Pi sessions and cannot be resumed.";
 	const runner = normalizeExternalCliRunnerStatus(target.runner);
 	if (!runner) return "External runners do not persist Pi sessions and cannot be resumed.";
-	if (!isZCodeAdapterId(runner.adapter.id)) return `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason}`;
+	if (!isZCodeAdapterId(runner.adapter.id)) return `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason ?? "the adapter declares no resume support"}`;
 	if (target.state === "running" || target.state === "queued") return `ZCode run '${target.runId}' is still running. Wait for it to finish, then use subagent_resume.`;
 	if (runner.machine) return `ZCode run '${target.runId}' ran on another machine, and a resumed ZCode session must launch where its session lives. Start a new run instead.`;
 	// The normalized runner drops contextWindow (the child never sees it), so read the raw recorded runner.
@@ -2355,10 +2356,10 @@ async function resumeAsyncRun(input: {
 	// The recorded runner.adapter is a descriptor object ({ id, version, executionMode }); the
 	// adapter id only exists in normalized form.
 	const externalCliStatusRunner = target.source === "async" && target.runner?.type === "external-cli" ? normalizeExternalCliRunnerStatus(target.runner) : undefined;
-	if (target.source === "async" && target.runner?.type === "external-cli" && !isZCodeAdapterId(externalCliStatusRunner?.adapter.id)) {
+	if (target.source === "async" && target.runner?.type === "external-cli" && externalCliStatusRunner?.capabilities.resume !== true) {
 		const runner = externalCliStatusRunner;
 		const message = runner
-			? `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason}`
+			? `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason ?? "the adapter declares no resume support"}`
 			: "External runners do not persist Pi sessions and cannot be resumed.";
 		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
 	}
@@ -5206,7 +5207,7 @@ function workflowChildResult(
 	const externalRunner = normalizeExternalCliRunnerStatus(externalResult?.runner ?? externalStatusStep?.runner);
 	const externalProcess = externalResult?.externalProcess ?? externalStatusStep?.externalProcess;
 	const externalAdapter = externalRunner ? externalCliReceiptMetadata({ runner: externalRunner, externalProcess, outputReference }) : undefined;
-	if (externalAdapter) resumability = { state: "not-resumable", reason: externalAdapter.nonResumableReason };
+	if (externalAdapter && externalAdapter.capabilities.resume !== true) resumability = { state: "not-resumable", reason: externalAdapter.nonResumableReason ?? "external runner" };
 	const lane = normalizeWorkflowLaneMetadata(childParams.lane, `workflow child '${key}'.lane`);
 	assertWorkflowLaneKey(lane, key, `workflow child '${key}'.lane`);
 	return {

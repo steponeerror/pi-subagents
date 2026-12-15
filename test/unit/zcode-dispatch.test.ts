@@ -292,8 +292,10 @@ describe("ZCode adapter registration and contract", () => {
 			const status = resolveExternalCliRunnerStatus({ adapter, command: "zcode" });
 			assert.equal(status.adapter.executionMode, "one-shot-prompt-file");
 			assert.equal(status.adapter.id, adapter);
-			assert.equal(status.nonResumableReason.length > 0, true, "Phase 1 (D1=B) keeps resume unsupported");
+			assert.equal(status.capabilities.resume, true, "slice 3: real-machine resume evidence flips the flag");
+			assert.equal(status.nonResumableReason, undefined, "a resumable adapter records no nonResumableReason");
 			assert.ok(status.safety, "code-owned adapters declare their safety profile");
+			assert.equal(status.safety?.sessionReuse, true, "ZCode reuses its persisted session across follow-ups");
 			assert.equal(status.safety?.access, adapter === "zcode" ? "read-only" : "workspace-write");
 		}
 	});

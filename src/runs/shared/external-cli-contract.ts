@@ -76,8 +76,8 @@ export const EXTERNAL_CLI_ADAPTER_SAFETY = {
 	"claude-code-writer": { access: "workspace-write", authentication: "existing-cli-required", permissionMode: "acceptEdits", tools: "Read,Write,Edit,Glob,Grep", mcp: "empty-strict", settingSources: "user", userSettingsTrust: "required", sessionPersistence: false },
 	"cursor-agent": { access: "read-only", authentication: "cursor-api-key-or-existing-login", mode: "ask", sandbox: "enabled", workspaceTrust: "existing-required", sessionReuse: false },
 	"cursor-agent-writer": { access: "workspace-write", authentication: "cursor-api-key-or-existing-login", mode: "print", sandbox: "enabled", workspaceTrust: "existing-required", sessionReuse: false },
-	"zcode": { access: "read-only", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: false, disallowedTools: "Write,Edit,Bash", ephemeralWorkerProfile: true },
-	"zcode-writer": { access: "workspace-write", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: false, disallowedTools: "", ephemeralWorkerProfile: true },
+	"zcode": { access: "read-only", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: true, disallowedTools: "Write,Edit,Bash", ephemeralWorkerProfile: true },
+	"zcode-writer": { access: "workspace-write", authentication: "existing-cli-required", mode: "yolo", sandbox: "disabled", workspaceTrust: "not-modeled", sessionReuse: true, disallowedTools: "", ephemeralWorkerProfile: true },
 } as const satisfies Record<CodeOwnedExternalCliAdapterId, Record<string, string | boolean>>;
 
 export function parseExternalCliCapabilityNarrowing(value: unknown, label: string): ExternalCliCapabilityNarrowing | undefined {
@@ -107,6 +107,10 @@ export function resolveExternalCliRunnerStatus(input: {
 	const promptFile = cursor || zcode;
 	const profileSafety = input.adapter ? EXTERNAL_CLI_ADAPTER_SAFETY[input.adapter] : undefined;
 	const unsupported = promptFile ? PROMPT_FILE_UNSUPPORTED : UNSUPPORTED;
+	// Slice 3: the real-machine resume run accepted `--resume` on the session this
+	// adapter persists, so the ZCode adapters declare resume support; the other
+	// adapters keep the recorded reason why they cannot.
+	const resumable = zcode;
 	return {
 		type: "external-cli",
 		command: input.command,
@@ -122,15 +126,15 @@ export function resolveExternalCliRunnerStatus(input: {
 		capabilities: {
 			stop: true,
 			steer: false,
-			resume: false,
+			resume: resumable,
 			structuredOutput: false,
 			toolEvents: false,
 			supervisor: "unsupported",
 			forkContext: false,
 			extensionBindings: false,
 		},
-		unsupportedReasons: unsupported,
-		nonResumableReason: unsupported.resume,
+		unsupportedReasons: resumable ? { ...unsupported, resume: "" } : unsupported,
+		...(resumable ? {} : { nonResumableReason: unsupported.resume }),
 	};
 }
 
@@ -187,6 +191,6 @@ export function externalCliReceiptMetadata(input: {
 		} : input.outputReference ? { outputArtifacts: { finalOutputPath: input.outputReference } } : {}),
 		handoff: { mode: "fresh" },
 		supervisor: { mode: "unsupported", reason: runner.unsupportedReasons.supervisor },
-		nonResumableReason: runner.nonResumableReason,
+		...(runner.nonResumableReason !== undefined ? { nonResumableReason: runner.nonResumableReason } : {}),
 	};
 }

@@ -119,6 +119,9 @@ const EXTERNAL_CLI_CAPABILITIES = {
 	extensionBindings: false,
 } as const;
 
+/** The ZCode adapters declare resume support (slice-3 real-machine evidence), so their receipts carry `resume: true`. */
+const RESUMABLE_EXTERNAL_CLI_ADAPTER_IDS = new Set(["zcode", "zcode-writer"]);
+
 function parseExternalCliMachine(value: unknown, label: string): void {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label}.machine must be an object.`);
 	const machine = value as Record<string, unknown>;
@@ -170,7 +173,10 @@ function parseExternalCliReceiptMetadata(value: unknown, key: string, source: st
 	const capabilityRecord = capabilities as Record<string, unknown>;
 	const unknownCapabilities = Object.keys(capabilityRecord).filter((field) => !(field in EXTERNAL_CLI_CAPABILITIES));
 	if (unknownCapabilities.length > 0) throw new Error(`${label}.capabilities has unsupported fields: ${unknownCapabilities.join(", ")}.`);
-	for (const [capability, expected] of Object.entries(EXTERNAL_CLI_CAPABILITIES)) {
+	const expectedCapabilities = RESUMABLE_EXTERNAL_CLI_ADAPTER_IDS.has(adapterRecord.id)
+		? { ...EXTERNAL_CLI_CAPABILITIES, resume: true }
+		: EXTERNAL_CLI_CAPABILITIES;
+	for (const [capability, expected] of Object.entries(expectedCapabilities)) {
 		if (capabilityRecord[capability] !== expected) throw new Error(`${label}.capabilities.${capability} is invalid.`);
 	}
 	if (metadata.machine !== undefined) parseExternalCliMachine(metadata.machine, label);
@@ -204,7 +210,7 @@ function parseExternalCliReceiptMetadata(value: unknown, key: string, source: st
 	const unknownSupervisor = Object.keys(supervisorRecord).filter((field) => !["mode", "reason"].includes(field));
 	if (unknownSupervisor.length > 0) throw new Error(`${label}.supervisor has unsupported fields: ${unknownSupervisor.join(", ")}.`);
 	if (supervisorRecord.mode !== "unsupported" || typeof supervisorRecord.reason !== "string" || !supervisorRecord.reason.trim()) throw new Error(`${label}.supervisor is invalid.`);
-	if (typeof metadata.nonResumableReason !== "string" || !metadata.nonResumableReason.trim()) throw new Error(`${label}.nonResumableReason is missing.`);
+	if (capabilityRecord.resume !== true && (typeof metadata.nonResumableReason !== "string" || !metadata.nonResumableReason.trim())) throw new Error(`${label}.nonResumableReason is missing.`);
 	const outputArtifacts = metadata.outputArtifacts;
 	if (outputArtifacts !== undefined) {
 		if (!outputArtifacts || typeof outputArtifacts !== "object" || Array.isArray(outputArtifacts)) throw new Error(`${label}.outputArtifacts must be an object.`);
