@@ -425,6 +425,47 @@ describe("ZCode event translator", () => {
 			h.feed({ type: "turn.started", sessionId: ROOT_SESSION, payload: {} });
 			assert.equal(h.translator.finish(), undefined);
 		});
+
+		// 2026-12-15: in direct mode the root session IS the worker, so a root tool result must
+		// close the in-flight call like any worker result. Before the fix every root tool stayed
+		// "open" forever, and the runner raised needs_attention (tool_open_threshold) for each
+		// one of them.
+		it("closes each root tool call when its result arrives", () => {
+			const h = createHarness("direct");
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "scheduled", toolCallId: "call_a", toolName: "Bash", input: { command: "echo a" } } });
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "started", toolCallId: "call_a", toolName: "Bash" } });
+			const closed = h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "result", toolCallId: "call_a", result: { success: true, content: [{ type: "text", text: "a" }] } } });
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "scheduled", toolCallId: "call_b", toolName: "Read", input: { file_path: "/x" } } });
+			const next = h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "started", toolCallId: "call_b", toolName: "Read" } });
+
+			const ends = h.events.filter((e) => e.type === "tool_execution_end");
+			assert.deepEqual(ends.map((e) => e.toolCallId), ["call_a"]);
+			assert.equal(ends[0].isError, false);
+			const results = h.events.filter((e) => e.type === "message_end" && e.message?.role === "toolResult");
+			assert.deepEqual(results.map((e) => e.message.toolCallId), ["call_a"]);
+			assert.equal(results[0].message.content[0].text, "a");
+			assert.match(closed?.message ?? "", /Bash ok/);
+			// call_a is closed, so only call_b itself is in flight: no "+1 running" suffix.
+			assert.doesNotMatch(next?.message ?? "", /running/);
+		});
+
+		it("marks a failed root tool call as an error", () => {
+			const h = createHarness("direct");
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "scheduled", toolCallId: "call_bad", toolName: "Bash", input: { command: "false" } } });
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "started", toolCallId: "call_bad", toolName: "Bash" } });
+			h.feed({ type: "tool.updated", sessionId: ROOT_SESSION, payload: { kind: "error", toolCallId: "call_bad", error: { message: "exit 1" } } });
+			const ends = h.events.filter((e) => e.type === "tool_execution_end");
+			assert.deepEqual(ends.map((e) => [e.toolCallId, e.isError]), [["call_bad", true]]);
+		});
+
+		it("pairs every root tool start with an end on the direct fixture", () => {
+			const h = createHarness("direct");
+			h.feedFixture("direct-bigread.jsonl");
+			const starts = h.events.filter((e) => e.type === "tool_execution_start");
+			const ends = h.events.filter((e) => e.type === "tool_execution_end");
+			assert.ok(starts.length > 0);
+			assert.deepEqual(ends.map((e) => e.toolCallId), starts.map((e) => e.toolCallId));
+		});
 	});
 
 	describe("oversized line accounting", () => {

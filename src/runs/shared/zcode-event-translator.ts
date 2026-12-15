@@ -361,7 +361,12 @@ export function createZCodeEventTranslator(input: {
 					? textOf(resultPart.content)
 					: textOf(payload.content);
 
-			if (sessionKind === "root") {
+			// The launcher-only bookkeeping below is for driver mode, where the root session merely
+			// hosts the one Agent call. In direct mode the root session IS the worker (same rule
+			// as the "started" branch), so its results must fall through to the worker path.
+			// Missing this kept every direct-mode tool "open" forever (2026-12-15: one
+			// needs_attention / tool_open_threshold notice per tool for zcode-designer).
+			if (sessionKind === "root" && !isWorkSession(sessionKind)) {
 				if (toolCallId === rootAgentToolCallId) {
 					if (resultPart) rootAgentResult = resultPart;
 					else rootAgentResult = { success: !failed, content: [{ type: "text", text: resultText }] };
