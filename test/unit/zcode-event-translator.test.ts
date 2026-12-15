@@ -496,7 +496,14 @@ describe("ZCode event translator", () => {
 	describe("resume mode", () => {
 		it("treats a child-prefixed session as the work session when resuming it", () => {
 			const h = createHarness("direct", Date.now, undefined, CHILD_SESSION);
+			// Design risk 1: tool events for the resumed session must be translated, not dropped.
+			h.feed(toolStarted(CHILD_SESSION, "call_resume", "Bash"));
+			h.feed(toolResult(CHILD_SESSION, "call_resume", "resume-probe-ok"));
 			h.feed(turnCompleted(CHILD_SESSION, "Reviewed again: still correct.", USAGE));
+			const starts = h.events.filter((event: { type?: string; toolCallId?: string }) => event.type === "tool_execution_start");
+			assert.deepEqual(starts.map((event: { toolCallId?: string }) => event.toolCallId), ["call_resume"]);
+			const ends = h.events.filter((event: { type?: string; toolCallId?: string }) => event.type === "tool_execution_end");
+			assert.deepEqual(ends.map((event: { toolCallId?: string }) => event.toolCallId), ["call_resume"]);
 			const terminal = h.translator.finish();
 			assert.equal(terminal?.state, "completed");
 			assert.equal(terminal?.output, "Reviewed again: still correct.");
@@ -505,6 +512,13 @@ describe("ZCode event translator", () => {
 
 		it("refuses a driver-strategy launch that carries resumeSessionId", () => {
 			assert.throws(() => createZCodeEventTranslator({ strategy: "driver", resumeSessionId: CHILD_SESSION }), /resume/i);
+		});
+
+		it("does not mention a launcher in the turn-end progress of a direct run", () => {
+			const h = createHarness("direct");
+			const progress = h.feed(turnCompleted(ROOT_SESSION, "Done", USAGE));
+			assert.equal(progress?.phase, "completing");
+			assert.doesNotMatch(progress?.message ?? "", /launcher/);
 		});
 	});
 

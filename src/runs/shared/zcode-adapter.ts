@@ -704,13 +704,13 @@ export function resolveZCodeLaunch(input: {
 		args.push("--attach", promptFilePath);
 		args.push("--prompt", ATTACH_HELPER_PROMPT);
 		args.push("--disallowed-tools", disallow.join(" "));
-		return finalizeLaunch(input, command, args, runPrompt, promptFilePath, temporaryDirectories, temporaryFiles, environmentValues, disallow);
+		return finalizeLaunch(input, command, args, runPrompt, promptFilePath, temporaryDirectories, temporaryFiles, environmentValues);
 	} else {
 		runPrompt = promptWithRules;
 		args.push("--prompt", runPrompt);
 	}
 	args.push("--disallowed-tools", disallow.join(" "));
-	return finalizeLaunch(input, command, args, runPrompt, undefined, temporaryDirectories, temporaryFiles, environmentValues, disallow);
+	return finalizeLaunch(input, command, args, runPrompt, undefined, temporaryDirectories, temporaryFiles, environmentValues);
 }
 
 function finalizeLaunch(
@@ -722,7 +722,6 @@ function finalizeLaunch(
 	temporaryDirectories: string[],
 	temporaryFiles: string[],
 	environmentValues: Record<string, string>,
-	_disallow: string[],
 ): ReturnType<typeof resolveZCodeLaunch> {
 	const prefix = [...(input.commandPrefixArgs ?? [])];
 	const values = Object.keys(environmentValues).length > 0 ? environmentValues : undefined;

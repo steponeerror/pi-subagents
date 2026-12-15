@@ -221,7 +221,6 @@ export function createZCodeEventTranslator(input: {
 	const childUsage = emptyBucket();
 	let rootTurns = 0;
 	let childTurns = 0;
-	let _rootResultType: string | null = null;
 	let childResultType: string | null = null;
 	let childReport: string | undefined;
 	let directReport: string | undefined;
@@ -529,14 +528,13 @@ export function createZCodeEventTranslator(input: {
 			rootTurns += 1;
 			addUsage(rootUsage, usage);
 			liveWorkerUsage = undefined;
-			if (resultType !== null) _rootResultType = resultType;
 			if (strategy === "direct") {
 				if (response.length > 0) directReport = response;
 				// Same legacy-stream fallback as the driver branch above.
 				if (!emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
 				emittedPerRequestMessageEnd = false;
 			}
-			return progress("completing", `[launcher] turn finished · finalizing…`);
+			return progress("completing", strategy === "direct" ? "[worker] turn finished · finalizing…" : "[launcher] turn finished · finalizing…");
 		}
 
 		return undefined;
