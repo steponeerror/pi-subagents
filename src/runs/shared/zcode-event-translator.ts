@@ -207,6 +207,10 @@ export function createZCodeEventTranslator(input: {
 	let workRequests = 0;
 
 	let liveWorkerUsage: ZCodeUsageBucket | undefined;
+	// True once per-request assistant message_end events went out on the work
+	// session since the last turn boundary; suppresses turn.completed's legacy
+	// single emission so turns and tokens are not counted twice.
+	let emittedPerRequestMessageEnd = false;
 	const rootUsage = emptyBucket();
 	const childUsage = emptyBucket();
 	let rootTurns = 0;
@@ -435,10 +439,16 @@ export function createZCodeEventTranslator(input: {
 
 		// Per-model-request live usage on the work session: displayed mid-run, folded
 		// into the authoritative buckets at turn boundaries to avoid double counting.
+		// Each stopReason session.updated is one completed model request, so it also
+		// emits one assistant message_end: that is what drives the runner's turn
+		// count (ZCode's turn.completed only fires once per user turn).
 		const usage = record(payload.usage);
 		if (usage && stringValue(payload.stopReason) !== undefined && isWorkSession(sessionKind)) {
 			liveWorkerUsage ??= emptyBucket();
 			addUsage(liveWorkerUsage, usage);
+			const content = typeof payload.content === "string" ? payload.content : "";
+			emitAssistantMessageEnd(content, usage, now());
+			emittedPerRequestMessageEnd = true;
 		}
 		return undefined;
 	};
@@ -490,7 +500,10 @@ export function createZCodeEventTranslator(input: {
 			}
 			if (resultType !== null) childResultType = resultType;
 			if (response.length > 0) childReport = response;
-			if (strategy === "driver") emitAssistantMessageEnd(response, usage, timestamp);
+			// Legacy-stream fallback: only emit when this turn had no per-request
+			// message_end events, so turns and tokens are never counted twice.
+			if (strategy === "driver" && !emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
+			emittedPerRequestMessageEnd = false;
 			return progress("completing", `[worker] finished (in ${childUsage.inputTokens} / out ${childUsage.outputTokens}) · finalizing…`);
 		}
 
@@ -501,7 +514,9 @@ export function createZCodeEventTranslator(input: {
 			if (resultType !== null) rootResultType = resultType;
 			if (strategy === "direct") {
 				if (response.length > 0) directReport = response;
-				emitAssistantMessageEnd(response, usage, timestamp);
+				// Same legacy-stream fallback as the driver branch above.
+				if (!emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
+				emittedPerRequestMessageEnd = false;
 			}
 			return progress("completing", `[launcher] turn finished · finalizing…`);
 		}

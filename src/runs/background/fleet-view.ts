@@ -108,6 +108,16 @@ function isNotFoundError(error: unknown): boolean {
 		&& (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+// ZCode 4.x's built-in package refresher prints one such line to stderr every 60s
+// and it cannot be switched off. A tail made up solely of these lines (plus blank
+// lines) carries no signal, so the panel skips that source and reads the next
+// one; any other line mixed in is shown untouched. Raw logs keep everything.
+const KNOWN_NOISE_TAIL_LINE = /^ZCode Built-in skipped \(not-due\)$/;
+
+function isKnownNoiseTail(lines: string[]): boolean {
+	return lines.length > 0 && lines.every((line) => !line.trim() || KNOWN_NOISE_TAIL_LINE.test(line));
+}
+
 function readTextTail(filePath: string, maxLines: number): TextTailResult {
 	let stat: fs.Stats;
 	try {
@@ -622,6 +632,7 @@ export function formatAsyncRunTranscript(status: AsyncStatus, asyncDir: string, 
 			const tail = readContainedTextTail(outputPath, lineLimit, [asyncDir], "output");
 			if (tail.error) warnings.push(`Output read failed for ${tail.path}: ${tail.error}`);
 			if (!tail.lines.some((line) => line.trim().length > 0)) continue;
+			if (isKnownNoiseTail(tail.lines)) continue;
 			transcriptLines = tail.lines;
 			transcriptSource = `${source.label} from ${tail.path}`;
 			truncated = tail.truncated;

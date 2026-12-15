@@ -978,6 +978,55 @@ describe("async run status inspection", () => {
 		}
 	});
 
+	it("skips an external stderr tail made only of ZCode built-in refresh noise", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-noise-tail-"));
+		try {
+			const stdoutPath = path.join(root, "external-0.stdout.log");
+			const stderrPath = path.join(root, "external-0.stderr.log");
+			fs.writeFileSync(stdoutPath, "STDOUT_SENTINEL", "utf-8");
+			fs.writeFileSync(stderrPath, "ZCode Built-in skipped (not-due)\n\nZCode Built-in skipped (not-due)\n", "utf-8");
+			const status: AsyncStatus = {
+				runId: "external-noise-tail", mode: "single", state: "running", startedAt: 100, currentStep: 0,
+				steps: [{
+					agent: "worker", status: "running", runner: { type: "external-cli", command: "example", args: [] } as never,
+					externalProcess: { startedAt: 100, stdoutPath, stderrPath },
+				}],
+			};
+
+			const text = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(text, /External stdout tail/);
+			assert.match(text, /STDOUT_SENTINEL/);
+			assert.doesNotMatch(text, /ZCode Built-in skipped/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps an external stderr tail that mixes refresh noise with a real error", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-noise-mix-"));
+		try {
+			const stdoutPath = path.join(root, "external-0.stdout.log");
+			const stderrPath = path.join(root, "external-0.stderr.log");
+			fs.writeFileSync(stdoutPath, "STDOUT_SENTINEL", "utf-8");
+			fs.writeFileSync(stderrPath, "ZCode Built-in skipped (not-due)\nError: worker crashed\n", "utf-8");
+			const status: AsyncStatus = {
+				runId: "external-noise-mix", mode: "single", state: "running", startedAt: 100, currentStep: 0,
+				steps: [{
+					agent: "worker", status: "running", runner: { type: "external-cli", command: "example", args: [] } as never,
+					externalProcess: { startedAt: 100, stdoutPath, stderrPath },
+				}],
+			};
+
+			const text = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(text, /External stderr tail/);
+			assert.match(text, /Error: worker crashed/);
+			assert.match(text, /ZCode Built-in skipped/);
+			assert.doesNotMatch(text, /External stdout tail/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("lists a non-empty external session id among transcript artifacts", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-external-session-"));
 		try {

@@ -142,15 +142,36 @@ describe("ZCode event translator", () => {
 			assert.equal(terminal.usage?.total.inputTokens, 3720 + 29756);
 		});
 
-		it("emits one assistant message_end for the child turn with its usage", () => {
+		it("emits one assistant message_end per work-session model request", () => {
 			const h = createHarness("driver");
 			h.feedFixture("driver-smoke.jsonl");
+			const assistant = h.events.filter((e) => e.type === "message_end" && e.message?.role === "assistant");
+			const perRequest = loadFixture("driver-smoke.jsonl")
+				.filter((event) => event.type === "session.updated" && typeof (event.payload as Record<string, unknown>)?.stopReason === "string");
+			assert.equal(perRequest.length, 2, "fixture must carry two per-request session.updated events");
+			assert.equal(assistant.length, perRequest.length, "each stopReason session.updated must produce exactly one assistant message_end");
+			// Intermediate requests carry no prose; the final request carries the report.
+			assert.equal(assistant[0]?.message?.content[0]?.text, "");
+			assert.equal(assistant[0]?.message?.usage?.input, 3613);
+			assert.equal(assistant[0]?.message?.usage?.output, 57);
+			assert.equal(assistant.at(-1)?.message?.content[0]?.text, CHILD_REPORT);
+			assert.equal(assistant.at(-1)?.message?.usage?.input, 107);
+			assert.equal(assistant.at(-1)?.message?.usage?.output, 50);
+			assert.equal(assistant.at(-1)?.message?.model, "GLM-5.3-Flash");
+		});
+
+		it("falls back to exactly one assistant message_end on an old-shape stream without per-request session.updated", () => {
+			const events = loadFixture("driver-smoke.jsonl").filter((event) => {
+				const payload = event.payload as Record<string, unknown> | undefined;
+				return !(event.type === "session.updated" && typeof payload?.stopReason === "string");
+			});
+			const h = createHarness("driver");
+			for (const event of events) h.feed(event);
 			const assistant = h.events.filter((e) => e.type === "message_end" && e.message?.role === "assistant");
 			assert.equal(assistant.length, 1);
 			assert.equal(assistant[0]?.message?.content[0]?.text, CHILD_REPORT);
 			assert.equal(assistant[0]?.message?.usage?.input, 3720);
 			assert.equal(assistant[0]?.message?.usage?.output, 107);
-			assert.equal(assistant[0]?.message?.model, "GLM-5.3-Flash");
 		});
 
 		it("never double counts the top-level result usage after a root turn", () => {

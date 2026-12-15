@@ -526,10 +526,11 @@ describe("ZCode single-launch dispatch", () => {
 		assert.ok((result.results?.[0]?.output ?? "").trim().length > 0, `reply must be non-empty, got: ${result.results?.[0]?.error ?? ""}`);
 
 		// status.json carries the parser progress the whole way (brief §3.2).
-		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number; progressText?: string; transcriptPath?: string }> };
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ externalProcess?: { externalSessionId?: string }; tokens?: { total?: number }; toolCount?: number; progressText?: string; transcriptPath?: string; turnCount?: number }> };
 		const step = status.steps?.[0];
 		assert.match(step?.externalProcess?.externalSessionId ?? "", /^sess_/, `externalSessionId missing, step: ${JSON.stringify({ toolCount: step?.toolCount, progressText: step?.progressText })}`);
 		assert.equal(step?.tokens?.total, 33820, "root and child usage must merge without double-counting");
+		assert.equal(step?.turnCount, 2, "turns must count model requests (per-request message_end), step: " + JSON.stringify({ turnCount: step?.turnCount, toolCount: step?.toolCount, progressText: step?.progressText }));
 		assert.equal((step?.toolCount ?? 0) >= 1, true, `toolCount missing, step: ${JSON.stringify({ toolCount: step?.toolCount, progressText: step?.progressText })}`);
 		assert.ok((step?.progressText ?? "").length > 0, "progressText must survive to status.json");
 
