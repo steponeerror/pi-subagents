@@ -492,6 +492,17 @@ export function resolveZCodeLaunch(input: {
 	toolBudget?: unknown;
 	/** Pi-level `tools` whitelist from the agent frontmatter, mapped per P1. */
 	tools?: readonly string[];
+	/**
+	 * The agent's resolved `inheritProjectContext`. Driver mode mirrors it into
+	 * the worker profile's `injectAgentsMd`, so ZCode itself injects the working
+	 * directory's repository instructions; omitted keeps the pi-subagents builtin
+	 * default (`true`, agents/*.md frontmatter) — discovery normalizes custom
+	 * agents to an explicit boolean before dispatch, same contract as
+	 * child-launch's `noContextFiles`. Direct mode has no worker profile: ZCode
+	 * always injects there and its CLI documents no off switch, so the value is
+	 * unused in that strategy.
+	 */
+	inheritProjectContext?: boolean;
 	/** Optional runner.contextWindow: overrides the selected model's context window so ZCode auto-compacts earlier. */
 	contextWindow?: number;
 	/** Test override for ~/.zcode/agents. */
@@ -632,7 +643,7 @@ export function resolveZCodeLaunch(input: {
 				"---",
 				`name: ${profileName}`,
 				"description: pi-subagents worker; generated per run by pi-subagents and deleted on exit",
-				"injectAgentsMd: false",
+				`injectAgentsMd: ${input.inheritProjectContext ?? true}`,
 				"maxTurns: 100",
 				`tools: [${workerTools.map((tool) => `"${tool}"`).join(", ")}]`,
 				"---",

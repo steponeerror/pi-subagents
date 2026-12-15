@@ -225,7 +225,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 		assert.match(path.basename(profilePath), /^pislim-\d+-0-[0-9a-f]+\.md$/);
 		const profile = fs.readFileSync(profilePath, "utf8");
 		assert.match(profile, /^---\n/);
-		assert.match(profile, /injectAgentsMd: false/, "driver mode never injects the repository AGENTS.md");
+		assert.match(profile, /injectAgentsMd: true/, "an omitted inheritProjectContext keeps the pi-subagents builtin default (true)");
 		assert.match(profile, /maxTurns: 100/);
 		assert.match(profile, /tools: \[.*"Read".*"Bash".*"Edit".*"Write".*"Glob".*"Grep".*"TodoWrite".*"TodoRead".*"mcp__codegraph__codegraph_explore".*"RespondToCoordinator".*\]/);
 		assert.ok(profile.includes("<subagent_context_rules>"), "the context rules travel with the prompt");
@@ -246,6 +246,14 @@ describe("resolveZCodeLaunch (driver)", () => {
 		assert.ok(ZCODE_DRIVER_BASE_DISALLOW.every((tool) => disallowed.includes(tool)));
 		assert.ok(!disallowed.includes("Agent"));
 		assert.ok(launch.promptFilePath === undefined, "driver mode delivers the task through the profile body");
+	});
+
+	it("mirrors the agent's inheritProjectContext into the worker profile's injectAgentsMd", () => {
+		const h = launchHarness();
+		const inherit = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, inheritProjectContext: true, userAgentsDir: h.userAgentsDir });
+		assert.match(fs.readFileSync(inherit.temporaryFiles[0]!, "utf8"), /^injectAgentsMd: true$/m, "inheritProjectContext: true asks ZCode to inject the working directory's repository instructions");
+		const exclude = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 1, inheritProjectContext: false, userAgentsDir: h.userAgentsDir });
+		assert.match(fs.readFileSync(exclude.temporaryFiles[0]!, "utf8"), /^injectAgentsMd: false$/m, "inheritProjectContext: false keeps the worker free of repository instructions");
 	});
 
 	it("honors the read-only adapter: no writer tools anywhere", () => {

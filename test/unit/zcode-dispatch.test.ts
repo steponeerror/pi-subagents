@@ -459,10 +459,16 @@ describe("ZCode single-launch dispatch", () => {
 		const fixturePath = fileURLToPath(new URL("../../test/fixtures/zcode/driver-smoke.jsonl", import.meta.url));
 		const command = writeFakeZcode(path.join(dir, "bin"), `
 			const fsMod = require("node:fs");
+			const pathMod = require("node:path");
 			const configPath = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+			const argv = process.argv.slice(1);
+			const promptArg = argv[argv.indexOf("--prompt") + 1] ?? "";
+			const workerMatch = promptArg.match(/subagent_type: "(pislim-[^"]+)"/);
+			const profilePath = workerMatch ? pathMod.join(process.env.HOME, ".zcode", "agents", workerMatch[1] + ".md") : null;
 			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({
-				argv: process.argv.slice(1),
+				argv,
 				providerConfig: configPath ? fsMod.readFileSync(configPath, "utf-8") : null,
+				workerProfile: profilePath && fsMod.existsSync(profilePath) ? fsMod.readFileSync(profilePath, "utf-8") : null,
 			}) + "\\n");
 			for (const line of fsMod.readFileSync(${JSON.stringify(fixturePath)}, "utf-8").split("\\n")) {
 				if (line.trim()) process.stdout.write(line + "\\n");
@@ -488,11 +494,12 @@ describe("ZCode single-launch dispatch", () => {
 		const result = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { success?: boolean; results?: Array<{ output?: string; error?: string; artifactPaths?: { metadataPath?: string; transcriptPath?: string } }> };
 
 		const records = fs.existsSync(evidence)
-			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv?: string[]; providerConfig?: string | null })
+			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv?: string[]; providerConfig?: string | null; workerProfile?: string | null })
 			: [];
 		const launch = records.find((record) => record.argv?.includes("--mode"));
 		assert.ok(launch, "fake zcode recorded no real launch");
 		assert.ok(launch.argv?.includes("--no-color"));
+		assert.match(launch.workerProfile ?? "", /^injectAgentsMd: false$/m, "an agent without inherited project context keeps injectAgentsMd off in the worker profile");
 		const disallowed = launch.argv?.[launch.argv.indexOf("--disallowed-tools") + 1] ?? "";
 		assert.ok(disallowed.includes("Bash"), `read-only adapter must still disallow Bash, got ${JSON.stringify(disallowed)}`);
 		const config = JSON.parse(launch.providerConfig ?? "{}") as { config?: { defaultModelSelection?: Record<string, unknown> } };
@@ -537,6 +544,44 @@ describe("ZCode single-launch dispatch", () => {
 		const runDir = path.join(ASYNC_DIR, id);
 		const leftoverTmp = fs.existsSync(runDir) ? fs.readdirSync(runDir).filter((name) => name.endsWith(".zcode-tmp")) : [];
 		assert.deepEqual(leftoverTmp, [], "temporary provider-config directory was not removed");
+	});
+
+	it("carries inheritProjectContext: true into the worker profile's injectAgentsMd", asyncOnly, async () => {
+		const dir = tempDir("zc-e2e-inherit-");
+		const evidence = path.join(dir, "argv.jsonl");
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			const fsMod = require("node:fs");
+			const pathMod = require("node:path");
+			const argv = process.argv.slice(1);
+			const promptArg = argv[argv.indexOf("--prompt") + 1] ?? "";
+			const workerMatch = promptArg.match(/subagent_type: "(pislim-[^"]+)"/);
+			const profilePath = workerMatch ? pathMod.join(process.env.HOME, ".zcode", "agents", workerMatch[1] + ".md") : null;
+			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({
+				argv,
+				workerProfile: profilePath && fsMod.existsSync(profilePath) ? fsMod.readFileSync(profilePath, "utf-8") : null,
+			}) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: {} }) + "\\n");
+			process.exit(0);
+		`);
+		const id = `zc-dispatch-inherit-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { inheritProjectContext: true, runner: { type: "external-cli", adapter: "zcode", command } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-inherit-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(id, 15_000);
+
+		const records = fs.existsSync(evidence)
+			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv?: string[]; workerProfile?: string | null })
+			: [];
+		const launch = records.find((record) => record.argv?.includes("--mode"));
+		assert.ok(launch, "fake zcode recorded no real launch");
+		assert.match(launch.workerProfile ?? "", /^injectAgentsMd: true$/m, "the worker profile must ask ZCode to inject the working directory's repository instructions");
 	});
 
 	it("dispatches runner.strategy: direct without launcher argv or worker profile artifacts", asyncOnly, async () => {

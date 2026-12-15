@@ -984,6 +984,7 @@ export async function runSingleStepInner(
 				...(step.tools ? { tools: step.tools } : {}),
 				...(step.runner.strategy ? { strategy: step.runner.strategy } : {}),
 				...(step.runner.contextWindow !== undefined ? { contextWindow: step.runner.contextWindow } : {}),
+				inheritProjectContext: step.inheritProjectContext,
 				...(step.toolBudget ? { toolBudget: step.toolBudget } : {}),
 				callbacks: {
 					...(ctx.onAttemptStart ? { onAttemptStart: ctx.onAttemptStart } : {}),
