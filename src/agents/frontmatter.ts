@@ -81,9 +81,10 @@ export function parseUnquotedList(raw: string | undefined): string[] | undefined
  * bracket sit on their own lines) into one logical line, so the line-based
  * parser below sees exactly the shape it already handles for `tools: [a, b]`.
  * The value may already carry items (`tools: [read,` — P2-2): any value that
- * opens a bracket and has not closed it yet is joined. A new top-level key
- * stops the join: a value left unclosed there is not a flow list, and its
- * lines must survive untouched.
+ * opens a bracket and has not closed it yet is joined, and the join survives
+ * an unindented continuation line that names no key (`bash` — P2-5). A new
+ * top-level key or a comment line stops the join: a value left unclosed there
+ * is not a flow list, and its lines must survive untouched.
  */
 function joinFlowListLines(lines: string[]): string[] {
 	const joined: string[] = [];
@@ -99,9 +100,15 @@ function joinFlowListLines(lines: string[]): string[] {
 		let closed = merged.includes("]");
 		while (!closed && index + 1 < lines.length) {
 			const next = lines[index + 1]!;
-			if (/^\S/.test(next) && !/^\]/.test(next.trim())) break;
+			const trimmedNext = next.trim();
+			// A new top-level key (the main loop's own key pattern) or a comment
+			// line ends the join: a value left unclosed there is not a flow list,
+			// and its lines must survive untouched. An unindented continuation
+			// that names no key — `bash]` under `tools: [read,` — is flow
+			// content and joins (P2-5).
+			if (trimmedNext.startsWith("#") || /^[\w-]+:/.test(trimmedNext)) break;
 			index += 1;
-			merged += ` ${next.trim()}`;
+			merged += ` ${trimmedNext}`;
 			closed = merged.includes("]");
 		}
 		joined.push(`${opener[1]}: ${merged}`);

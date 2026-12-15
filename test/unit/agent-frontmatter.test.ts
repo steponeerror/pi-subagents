@@ -335,6 +335,12 @@ describe("frontmatter comments", () => {
 		assert.equal(parsed.frontmatter.description, "x", "the new top-level key stays an independent key");
 	});
 
+	it("joins an unindented flow-list continuation that names no key (P2-5)", () => {
+		const parsed = parseFrontmatter("---\ntools: [read,\nbash]\nname: worker\n---\nbody");
+		assert.deepEqual(parseFrontmatterList(parsed.frontmatter.tools), ["read", "bash"], "a bare unindented item is flow content, not a new key");
+		assert.equal(parsed.frontmatter.name, "worker");
+	});
+
 	it("keeps # inside quoted list items and block scalars", () => {
 		assert.deepEqual(toolsOf('tools:\n  - "a # b"\n  - bash'), ['"a # b"', "bash"]);
 		assert.deepEqual(parseFrontmatterList(parseFrontmatter('---\ndefaultReads: "notes #1.md"\n---\nbody').frontmatter.defaultReads), ["notes #1.md"]);

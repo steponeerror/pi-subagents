@@ -310,7 +310,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 		const argsText = launch.args.join(" ");
 		assert.ok(argsText.includes("--prompt"));
 		assert.ok(!argsText.includes("--agent-always-background"), "direct mode runs no launcher agent");
-		assert.ok(ZCODE_DIRECT_BASE_DISALLOW.every((tool) => launch.args[launch.args.indexOf("--disallowed-tools") + 1]!.split(" ").includes("Agent")));
+		assert.ok(ZCODE_DIRECT_BASE_DISALLOW.every((tool) => launch.args[launch.args.indexOf("--disallowed-tools") + 1]!.split(" ").includes(tool)), "every base denylist entry is denied in direct mode");
 	});
 
 	it("moves prompts over 100 KiB into an --attach file instead of argv", () => {
@@ -530,10 +530,27 @@ describe("launch surface review fixes", () => {
 
 	it("maps the agent tools whitelist into the worker profile, dropping Pi-only names (P1-3)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
+		const launch = resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
 		assert.match(profile, /tools: \["Read", "Bash", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
 		assert.doesNotMatch(profile, /"Glob"|"Grep"|"TodoWrite"|contact_supervisor/, "the whitelist never widens to the default set and Pi-only names are dropped");
+	});
+
+	it("sweeps write tools out of a read-only whitelist before they reach the worker profile", () => {
+		const h = launchHarness();
+		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "write", "edit"] });
+		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
+		assert.match(profile, /tools: \["Read", "RespondToCoordinator"\]/, "Read survives the sweep, so the whitelist still maps and the launch does not throw");
+		assert.ok(!/"(Write|Edit|Bash)"/.test(profile), "the read-only adapter never carries write tools, whitelist or not");
+	});
+
+	it("fails a read-only launch whose whitelist holds nothing but write tools", () => {
+		const h = launchHarness();
+		assert.throws(
+			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["write"] }),
+			/maps to no ZCode tools/,
+			"after the read-only sweep an all-write whitelist is empty, so it fails closed",
+		);
 	});
 
 	it("fails the launch when the whitelist maps to no ZCode tool (P1-3)", () => {

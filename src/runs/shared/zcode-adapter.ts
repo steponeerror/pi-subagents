@@ -341,6 +341,16 @@ function resolveWorkerTools(adapter: ZCodeAdapterId, tools: readonly string[] | 
 	let list = tools !== undefined && tools.length > 0
 		? [...new Set(tools.map(mapPiToolToZCode).filter((tool): tool is string => tool !== undefined))]
 		: [...(adapter === ZCODE_ADAPTER_ID ? ZCODE_READ_ONLY_TOOLS : ZCODE_WRITER_TOOLS)];
+	// Hard guarantee, both run modes: `--disallowed-tools` only binds the root
+	// session's launcher, so in driver mode a whitelist naming a write tool would
+	// land verbatim in the read-only worker profile. The read-only adapter
+	// therefore sweeps Write/Edit/Bash out of the whitelist itself
+	// (case-insensitive like the Agent refusal below); an all-write whitelist
+	// then fails the empty check at the bottom.
+	if (adapter === ZCODE_ADAPTER_ID) {
+		const writeTools = new Set([...ZCODE_READ_ONLY_EXTRA_DISALLOW].map((tool) => tool.toLowerCase()));
+		list = list.filter((tool) => !writeTools.has(tool.toLowerCase()));
+	}
 	// Symmetric with excludeTools: the driver launcher starts the worker through
 	// the Agent tool, so the profile must never carry it either. Case-insensitive
 	// (P1-3): the mapping preserves the entry's own case, and ZCode-side names
