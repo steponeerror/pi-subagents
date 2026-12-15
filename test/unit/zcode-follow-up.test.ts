@@ -116,14 +116,22 @@ describe("zcode follow-up target validation", () => {
 		assert.match(error ?? "", /Start a new run/);
 	});
 
-	it("rejects a run that pinned runner.contextWindow", () => {
+	it("rejects a follow-up whose agent definition pins runner.contextWindow", () => {
+		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zcode-follow-up-"));
+		const target = resolveTarget();
+		// The recorded runner is normalized (no contextWindow survives into status.json), so the
+		// pin is read from the agent definition the follow-up would launch with.
+		const error = zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode", contextWindow: 100000 }) });
+		assert.match(error ?? "", new RegExp(RUN_ID));
+		assert.match(error ?? "", /agent 'zc' pins runner\.contextWindow/);
+		assert.match(error ?? "", /Start a new run/);
+	});
+
+	it("ignores a contextWindow that only a hand-patched status record carries", () => {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zcode-follow-up-"));
 		const target = resolveTarget();
 		patchRunner(target, { contextWindow: 100000 });
-		const error = zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode" }) });
-		assert.match(error ?? "", new RegExp(RUN_ID));
-		assert.match(error ?? "", /contextWindow/);
-		assert.match(error ?? "", /Start a new run/);
+		assert.equal(zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode" }) }), undefined);
 	});
 
 	it("rejects a run with no recorded external session id", () => {

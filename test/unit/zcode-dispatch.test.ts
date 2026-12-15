@@ -865,6 +865,7 @@ describe("ZCode follow-up dispatch", () => {
 		assert.ok(launch.argv.includes("--resume"), `resumed launch must pass --resume, got: ${JSON.stringify(launch.argv)}`);
 		assert.equal(launch.argv[launch.argv.indexOf("--resume") + 1], CHILD_SESSION);
 		assert.ok(launch.argv.includes("--prompt"), `resumed launch must pass --prompt, got: ${JSON.stringify(launch.argv)}`);
+		assert.ok(!launch.argv.includes("--model"), `a resumed session keeps the model saved inside it, so the launch passes no --model (design D3), got: ${JSON.stringify(launch.argv)}`);
 		assert.ok((launch.prompt ?? "").includes("You are a test agent."), "the agent system prompt travels inside the follow-up prompt");
 		assert.ok((launch.prompt ?? "").includes("Was the handoff review correct?"), "the follow-up text travels in the prompt");
 	});

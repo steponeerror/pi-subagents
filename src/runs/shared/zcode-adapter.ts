@@ -11,6 +11,7 @@
  * `getImmediateAbortTerminal`) are consumed there.
  */
 import * as crypto from "node:crypto";
+import { followUpRequestRunId, followUpRequestStableJson } from "./follow-up-request.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,10 +45,7 @@ export function isZCodeAdapterId(value: unknown): value is ZCodeAdapterId {
 
 /** Stable JSON (sorted keys) so the same follow-up request always digests the same. */
 export function zcodeFollowUpStableJson(value: unknown): string {
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (Array.isArray(value)) return `[${value.map(zcodeFollowUpStableJson).join(",")}]`;
-	const record = value as Record<string, unknown>;
-	return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${zcodeFollowUpStableJson(record[key])}`).join(",")}}`;
+	return followUpRequestStableJson(value);
 }
 
 /** Digest of one ZCode follow-up request: the source run + step, the recorded session, and the follow-up text. */
@@ -59,11 +57,7 @@ export function zcodeFollowUpRequestDigest(input: { sourceRunId: string; sourceS
 
 /** The follow-up run id derived from the request digest (UUID-shaped, same recipe as external-job follow-ups). */
 export function zcodeFollowUpRunId(requestDigest: string): string {
-	const hex = requestDigest.padEnd(32, "0").slice(0, 32).split("");
-	hex[12] = "4";
-	hex[16] = ((Number.parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
-	const value = hex.join("");
-	return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
+	return followUpRequestRunId(requestDigest);
 }
 
 export const ZCODE_REASONING_LEVELS = ["low", "high", "max"] as const;

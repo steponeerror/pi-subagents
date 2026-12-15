@@ -2043,8 +2043,9 @@ export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget
 	if (!isZCodeAdapterId(runner.adapter.id)) return `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason ?? "the adapter declares no resume support"}`;
 	if (target.state === "running" || target.state === "queued") return `ZCode run '${target.runId}' is still running. Wait for it to finish, then use subagent_resume.`;
 	if (runner.machine) return `ZCode run '${target.runId}' ran on another machine, and a resumed ZCode session must launch where its session lives. Start a new run instead.`;
-	// The normalized runner drops contextWindow (the child never sees it), so read the raw recorded runner.
-	if ((target.runner as { contextWindow?: unknown }).contextWindow !== undefined) return `ZCode run '${target.runId}' pinned runner.contextWindow, which a resumed session cannot honor: the session keeps the model saved inside it. Start a new run instead.`;
+	// The recorded runner is the normalized status, which drops contextWindow; the pin
+	// that matters is the one the follow-up launch would carry: the current agent definition's.
+	if (input.baseAgentConfig.runner?.type === "external-cli" && input.baseAgentConfig.runner.contextWindow !== undefined) return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' pins runner.contextWindow, which a resumed session cannot honor: the session keeps the model saved inside it. Start a new run instead.`;
 	if (!target.externalProcess?.externalSessionId) return `ZCode run '${target.runId}' recorded no external session id, so there is no ZCode session to resume. Start a new run instead.`;
 	const base = input.baseAgentConfig.runner;
 	if (base?.type !== "external-cli") return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' no longer declares an external-cli runner. Start a new run instead.`;
@@ -2400,6 +2401,7 @@ async function resumeAsyncRun(input: {
 
 	if (target.source === "async" && target.runner?.type === "external-cli" && isZCodeAdapterId(externalCliStatusRunner?.adapter.id)) {
 		if (attachChain) return { content: [{ type: "text", text: "ZCode follow-up does not support chain attachment. Use subagent_resume with message instead." }], isError: true, details: { mode: "management", results: [] } };
+		if (input.params.baseRef !== undefined) return { content: [{ type: "text", text: `ZCode follow-up does not take baseRef: a resumed session continues in the recorded cwd '${effectiveCwd}'. Resubmit without baseRef.` }], isError: true, details: { mode: "management", results: [] } };
 		const zcodeError = zcodeFollowUpTargetError({ target, baseAgentConfig });
 		if (zcodeError) return { content: [{ type: "text", text: zcodeError }], isError: true, details: { mode: "management", results: [] } };
 		const resumed = await resumeZCodeFollowUp({

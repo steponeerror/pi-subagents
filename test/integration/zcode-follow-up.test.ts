@@ -12,12 +12,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { inspectActiveAsyncCapacityOwner } from "../../src/runs/background/active-async-capacity.ts";
 import { clearExternalCliPreflightCacheForTests } from "../../src/runs/shared/external-cli-preflight.ts";
 import { zcodeFollowUpRequestDigest, zcodeFollowUpRunId } from "../../src/runs/shared/zcode-adapter.ts";
 import { createSubagentExecutor } from "../../src/runs/foreground/subagent-executor.ts";
 import type { SubagentState } from "../../src/shared/types.ts";
 import { ASYNC_DIR, executeAsyncSingle, installAsyncExecutionHooks, readStatus, waitForAsyncResultFile, waitForAsyncState } from "../support/async-execution-fixture.ts";
 import type { AsyncStatusPayload } from "../support/async-execution-fixture.ts";
+import { TEMP_ROOT_DIR } from "../../src/shared/types.ts";
 import { writeNodeCommand } from "../support/node-command.ts";
 import type { AgentConfig } from "../../src/agents/agents.ts";
 
@@ -37,9 +39,17 @@ function tempDir(prefix = "zc-follow-e2e-"): string {
 	tempDirs.push(dir);
 	return dir;
 }
+
+/**
+ * The runner child imports its bootstrap with `process.cwd()` live (worktree.ts reads it
+ * at module load), so a cwd deleted between launch and runner import crashes it with
+ * `ENOENT … uv_cwd`. The executor test must therefore keep its cwd alive until the
+ * follow-up run has settled; this defers those dirs to the afterEach sweep.
+ */
+const keepAliveDirs: string[] = [];
 afterEach(() => {
 	clearExternalCliPreflightCacheForTests();
-	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+	for (const dir of tempDirs.splice(0).concat(keepAliveDirs.splice(0))) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
 /** A fake zcode whose real-launch behavior is a caller-supplied script body. */
@@ -56,16 +66,20 @@ function writeFakeZcode(dir: string, launchBody: string): string {
 	`);
 }
 
-/** Fake zcode body: records its argv + prompt, then replays a resumed session. */
-function resumeBody(evidence: string): string {
+/** Fake zcode body: records its argv + prompt, then replays a resumed session.
+ * `holdMs` keeps the session open after the first event so the caller can inspect
+ * the run while it is still in flight. */
+function resumeBody(evidence: string, holdMs = 0): string {
 	return `
 		const fsMod = require("node:fs");
 		const argv = process.argv.slice(1);
 		fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ argv, prompt: argv[argv.indexOf("--prompt") + 1] ?? null }) + "\\n");
 		process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: ${JSON.stringify(ROOT_SESSION)}, payload: {} }) + "\\n");
-		process.stdout.write(JSON.stringify({ type: "turn.completed", sessionId: ${JSON.stringify(ROOT_SESSION)}, payload: { response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } } }) + "\\n");
-		process.stdout.write(JSON.stringify({ type: "result", sessionId: ${JSON.stringify(ROOT_SESSION)}, response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
-		process.exit(0);
+		setTimeout(() => {
+			process.stdout.write(JSON.stringify({ type: "turn.completed", sessionId: ${JSON.stringify(ROOT_SESSION)}, payload: { response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } } }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "result", sessionId: ${JSON.stringify(ROOT_SESSION)}, response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
+			process.exit(0);
+		}, ${holdMs});
 	`;
 }
 
@@ -127,7 +141,9 @@ function createExecutor(state: SubagentState, agents: Array<Record<string, unkno
 	return createSubagentExecutor({
 		pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName() { return "parent"; } } as never,
 		state,
-		config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} } as never,
+		// maxActiveAsyncRunsPerSession must be set or the capacity pool is never
+		// created (an undefined limit means unlimited, and unlimited = no slot files).
+		config: { maxSubagentDepth: 2, maxActiveAsyncRunsPerSession: 2, control: {}, intercomBridge: {} } as never,
 		asyncByDefault: false,
 		tempArtifactsDir: os.tmpdir(),
 		getSubagentSessionRoot: (parentSessionFile: string | null) => parentSessionFile ? path.join(path.dirname(parentSessionFile), path.basename(parentSessionFile, ".jsonl")) : os.tmpdir(),
@@ -148,6 +164,34 @@ function ctx(root: string) {
 
 function text(result: { content: Array<{ text?: string }> }): string {
 	return result.content[0]?.text ?? "";
+}
+
+// The runner writes the result file before its final status write; the external process's
+// exit (updateExternalProcess) and the runner process's own close (processTerminal.state
+// "observed") can each land one more status write after even that, so anything that must
+// not race the run's own bookkeeping waits for all three markers.
+const settled = (status: AsyncStatusPayload): boolean => status.endedAt !== undefined && status.steps?.[0]?.externalProcess?.endedAt !== undefined && status.processTerminal?.state === "observed";
+
+/** Waits for a launched run to settle (result file + final bookkeeping). */
+async function settle(id: string): Promise<void> {
+	await waitForAsyncResultFile(id, 15_000);
+	await waitForAsyncState(id, settled, 15_000);
+}
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Every occupied active-async-capacity slot's owner.json, across all session pools. */
+function findSlotOwnerFiles(): string[] {
+	const root = path.join(TEMP_ROOT_DIR, "session-active-async-capacity");
+	const found: string[] = [];
+	for (const pool of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+		const poolDir = path.join(root, pool);
+		for (const slot of fs.existsSync(poolDir) ? fs.readdirSync(poolDir) : []) {
+			const owner = path.join(poolDir, slot, "owner.json");
+			if (fs.existsSync(owner)) found.push(owner);
+		}
+	}
+	return found;
 }
 
 describe("ZCode follow-up starts a new run on the same ZCode session", () => {
@@ -173,13 +217,7 @@ describe("ZCode follow-up starts a new run on the same ZCode session", () => {
 		const firstId = `zc-follow-first-${Date.now().toString(36)}`;
 		const first = executeAsyncSingle(firstId, launchOptions(firstId, "Review the handoff and reply done."));
 		assert.equal(first.isError, undefined, first.content[0]?.text ?? "first launch failed");
-		await waitForAsyncResultFile(firstId, 15_000);
-		// The runner writes the result file before its final status write; the external
-		// process's exit (updateExternalProcess) and the runner process's own close
-		// (processTerminal.state "observed") can each land one more status write after even
-		// that, so the byte snapshot below waits for all three markers.
-		const settled = (status: AsyncStatusPayload) => status.endedAt !== undefined && status.steps?.[0]?.externalProcess?.endedAt !== undefined && status.processTerminal?.state === "observed";
-		await waitForAsyncState(firstId, settled, 15_000);
+		await settle(firstId);
 		const firstSteps = readSteps(firstId);
 		const sessionId = firstSteps[0]?.externalProcess?.externalSessionId;
 		assert.ok(sessionId, `first run recorded no external session id: ${JSON.stringify(firstSteps)}`);
@@ -194,8 +232,7 @@ describe("ZCode follow-up starts a new run on the same ZCode session", () => {
 		const second = executeAsyncSingle(followUpId, launchOptions(followUpId, FOLLOW_UP, followUp));
 		assert.equal(second.isError, undefined, second.content[0]?.text ?? "follow-up launch failed");
 		assert.equal(second.details?.asyncId, followUpId);
-		await waitForAsyncResultFile(followUpId, 15_000);
-		await waitForAsyncState(followUpId, settled, 15_000);
+		await settle(followUpId);
 
 		// The second launch resumes the SAME ZCode session with the follow-up prompt.
 		const records = readEvidence(evidence);
@@ -227,6 +264,72 @@ describe("ZCode follow-up starts a new run on the same ZCode session", () => {
 		assert.equal(repeated.isError, undefined, text(repeated));
 		assert.match(text(repeated), /already exists/);
 		assert.equal(repeated.details?.asyncId, followUpId);
+		// A launch that slipped past the dedupe guard would start asynchronously, so give the
+		// fake CLI a moment to record it before asserting that nothing started.
+		await pause(400);
 		assert.equal(readEvidence(evidence).length, 2, "the repeated submit must not launch the fake zcode again");
+	});
+
+	it("starts the follow-up through the executor, moves the source run's capacity slot, and refuses baseRef", async () => {
+		const dir = tempDir();
+		const evidence = path.join(dir, "argv.jsonl");
+		// The fake CLI holds each session open for a moment so the follow-up can be inspected while running.
+		const command = writeFakeZcode(path.join(dir, "bin"), resumeBody(evidence, 1500));
+		const cwd = tempDir("zc-follow-e2e-cwd-");
+		keepAliveDirs.push(cwd, dir);
+		tempDirs.splice(tempDirs.indexOf(cwd), 1);
+		tempDirs.splice(tempDirs.indexOf(dir), 1);
+
+		const firstId = `zc-follow-exec-${Date.now().toString(36)}`;
+		const first = executeAsyncSingle(firstId, {
+			agent: "zc",
+			task: "Review the handoff and reply done.",
+			agentConfig: zcAgent(command),
+			ctx: { pi: { events: { emit() {} } }, cwd, currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(first.isError, undefined, first.content[0]?.text ?? "first launch failed");
+		await settle(firstId);
+		const sessionId = readSteps(firstId)[0]?.externalProcess?.externalSessionId;
+		assert.ok(sessionId, `first run recorded no external session id: ${JSON.stringify(readSteps(firstId))}`);
+
+		// The follow-up goes through the real resume route (target resolution, validation,
+		// capacity transfer, launch) instead of a direct executeAsyncSingle call.
+		const executor = createExecutor(createState(), [zcAgent(command) as unknown as Record<string, unknown>]);
+		const resumed = await executor.execute("resume", { action: "resume", id: firstId, message: FOLLOW_UP }, new AbortController().signal, undefined, ctx(cwd));
+		assert.equal(resumed.isError, undefined, text(resumed));
+		const followUpId = zcodeFollowUpRunId(zcodeFollowUpRequestDigest({ sourceRunId: firstId, sourceStepIndex: 0, sessionId, followUp: FOLLOW_UP }));
+		assert.equal(resumed.details?.asyncId, followUpId, "the executor starts the follow-up under the digest-derived run id");
+		// While the follow-up is in flight it holds a capacity slot: the transfer looks for
+		// the source run's slot first, and since run 1 was launched via executeAsyncSingle
+		// (which acquires no slot) it falls back to a fresh acquisition for the follow-up.
+		// The slot is released again when the run ends, hence the while-running assertion.
+		await waitForAsyncState(followUpId, (status) => status.state === "running", 15_000);
+		const followUpStatus = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, followUpId, "status.json"), "utf-8")) as { state?: string; error?: string };
+		assert.equal(followUpStatus.state, "running", `the follow-up must be running while its fake session is held open, state: ${followUpStatus.state}, error: ${followUpStatus.error ?? ""}\nstatus: ${fs.readFileSync(path.join(ASYNC_DIR, followUpId, "status.json"), "utf-8").slice(0, 900)}`);
+		// findSlotOwnerFiles() deliberately scans every session pool (owner files are keyed by
+		// a session-id hash, and the run's status.json does not record which pool it used);
+		// staleness is fine — we only need SOME slot owned by the follow-up run id.
+		const followUpOwner = findSlotOwnerFiles()
+			.map((file) => JSON.parse(fs.readFileSync(file, "utf-8")) as { runId?: string })
+			.find((owner) => owner.runId === followUpId);
+		assert.ok(followUpOwner, `the transferred slot must be owned by the follow-up run '${followUpId}', owners: ${JSON.stringify(findSlotOwnerFiles().map((file) => JSON.parse(fs.readFileSync(file, "utf-8")).runId))}`);
+		await settle(followUpId);
+
+		const records = readEvidence(evidence);
+		assert.equal(records.length, 2, `expected exactly two fake-zcode launches, got ${records.length}`);
+		const launch = records[1]!;
+		assert.ok(launch.argv.includes("--resume"), `executor-started follow-up must pass --resume, got: ${JSON.stringify(launch.argv)}`);
+		assert.equal(launch.argv[launch.argv.indexOf("--resume") + 1], sessionId);
+		assert.equal(inspectActiveAsyncCapacityOwner({ sessionId: "session-1", runId: followUpId, asyncDir: path.join(ASYNC_DIR, followUpId) }).relation, "current", "the follow-up must own the transferred capacity slot");
+
+		// baseRef is refused up front (design D5): a resumed session continues in its recorded cwd.
+		const withBaseRef = await executor.execute("resume", { action: "resume", id: firstId, message: `${FOLLOW_UP} (with baseRef)`, baseRef: "master" }, new AbortController().signal, undefined, ctx(cwd));
+		assert.equal(withBaseRef.isError, true, `baseRef must be refused, got: ${text(withBaseRef)}`);
+		assert.match(text(withBaseRef), /baseRef/);
+		await pause(400);
+		assert.equal(readEvidence(evidence).length, 2, "the refused baseRef submit must not launch the fake zcode");
 	});
 });
