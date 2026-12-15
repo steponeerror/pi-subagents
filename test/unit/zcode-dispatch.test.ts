@@ -18,6 +18,7 @@ import { discoverAgentsAll } from "../../src/agents/agents.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS, isCodeOwnedExternalCliAdapterId, resolveExternalCliRunnerStatus, validateCodeOwnedProfileRunner } from "../../src/runs/shared/external-cli-contract.ts";
 import { formatHerdrMachineRunnerUnsupported } from "../../src/runs/shared/herdr-machine.ts";
 import { mapPiToolToZCode, resolveZCodeLaunch, resolveZCodeOverride, type ZCodeOverride } from "../../src/runs/shared/zcode-adapter.ts";
+import { DEFAULT_CONTROL_CONFIG } from "../../src/runs/shared/subagent-control.ts";
 import { runExternalCli } from "../../src/runs/shared/external-cli-runner.ts";
 import { clearExternalCliPreflightCacheForTests } from "../../src/runs/shared/external-cli-preflight.ts";
 import { buildAsyncRunnerSteps } from "../../src/runs/background/async-execution.ts";
@@ -621,5 +622,67 @@ describe("ZCode single-launch dispatch", () => {
 		assert.ok(argvText.includes("Review the handoff"), "direct mode delivers the task itself, not a launcher prompt");
 		const workersLeft = listWorkers().filter((name) => !workersBefore.includes(name));
 		assert.deepEqual(workersLeft, [], "direct mode must not write a pislim worker profile");
+	});
+
+	it("keeps the parser-observed thinking level on the settled step", async () => {
+		const dir = tempDir("zc-e2e-thinking-");
+		const fixturePath = fileURLToPath(new URL("../../test/fixtures/zcode/driver-smoke.jsonl", import.meta.url));
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			const fsMod = require("node:fs");
+			for (const line of fsMod.readFileSync(${JSON.stringify(fixturePath)}, "utf-8").split("\\n")) {
+				if (line.trim()) process.stdout.write(line + "\\n");
+			}
+			process.exit(0);
+		`);
+		const id = `zc-dispatch-thinking-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { runner: { type: "external-cli", adapter: "zcode", command } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-thinking-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(id, 15_000);
+
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; model?: string; thinking?: string }> };
+		const step = status.steps?.[0];
+		assert.equal(step?.status, "complete");
+		assert.equal(step?.thinking, "high", `settled step must keep the parser-observed thinking level, got: ${JSON.stringify({ thinking: step?.thinking, model: step?.model })}`);
+		assert.match(step?.model ?? "", /GLM-5\.3-Flash/, "settled step keeps the usage-observed model");
+	});
+
+	it("clears the long-running activity state when the external process settles", async () => {
+		const dir = tempDir("zc-e2e-activity-");
+		const fixturePath = fileURLToPath(new URL("../../test/fixtures/zcode/driver-smoke.jsonl", import.meta.url));
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			const fsMod = require("node:fs");
+			for (const line of fsMod.readFileSync(${JSON.stringify(fixturePath)}, "utf-8").split("\\n")) {
+				if (line.trim()) process.stdout.write(line + "\\n");
+			}
+			// Stay alive past the 1s activity timer so the long-running notice fires mid-run.
+			setTimeout(() => process.exit(0), 2200);
+		`);
+		const id = `zc-dispatch-activity-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { runner: { type: "external-cli", adapter: "zcode", command } } as never),
+			controlConfig: { ...DEFAULT_CONTROL_CONFIG, activeNoticeAfterTokens: 1 },
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-activity-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(id, 20_000);
+
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; error?: string; activityState?: string }>; activityState?: string };
+		const step = status.steps?.[0];
+		assert.equal(step?.status, "complete", `activity run failed: ${JSON.stringify({ error: step?.error, state: status.steps?.[0]?.activityState })}`);
+		assert.ok(!("activityState" in step), `settled step must not keep activityState, got: ${JSON.stringify(status.steps?.[0])}`);
+		assert.equal(status.activityState, undefined, "run-level activity state must not linger after the last external step settles");
 	});
 });

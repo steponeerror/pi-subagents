@@ -945,6 +945,58 @@ describe("async run status inspection", () => {
 		}
 	});
 
+	it("shows status.json recent output for a running external step before external log tails", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-external-recent-"));
+		try {
+			const stdoutPath = path.join(root, "external-0.stdout.log");
+			const stderrPath = path.join(root, "external-0.stderr.log");
+			fs.writeFileSync(stdoutPath, "STDOUT_SENTINEL", "utf-8");
+			fs.writeFileSync(stderrPath, "STDERR_SENTINEL", "utf-8");
+			const status: AsyncStatus = {
+				runId: "external-recent", mode: "single", state: "running", startedAt: 100, currentStep: 0,
+				steps: [{
+					agent: "worker", status: "running", runner: { type: "external-cli", command: "example", args: [] } as never,
+					recentOutput: ["RECENT_LINE_ONE", "RECENT_LINE_TWO"],
+					externalProcess: { startedAt: 100, stdoutPath, stderrPath },
+				}],
+			};
+
+			const text = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(text, /Recent output from status\.json/);
+			assert.match(text, /RECENT_LINE_ONE/);
+			assert.doesNotMatch(text, /STDERR_SENTINEL/);
+			assert.doesNotMatch(text, /STDOUT_SENTINEL/);
+
+			// Without recent output the external logs remain the running evidence, stderr first.
+			delete status.steps![0]!.recentOutput;
+			const fallback = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(fallback, /External stderr tail/);
+			assert.match(fallback, /STDERR_SENTINEL/);
+			assert.doesNotMatch(fallback, /STDOUT_SENTINEL/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("lists a non-empty external session id among transcript artifacts", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-external-session-"));
+		try {
+			const status: AsyncStatus = {
+				runId: "external-session", mode: "single", state: "complete", startedAt: 100,
+				steps: [{
+					agent: "worker", status: "complete",
+					runner: { type: "external-cli", command: "example", args: [] } as never,
+					externalProcess: { startedAt: 100, endedAt: 150, durationMs: 50, stdoutPath: path.join(root, "external-0.stdout.log"), stderrPath: path.join(root, "external-0.stderr.log"), externalSessionId: "sess_subagent_agent_1234" },
+				}],
+			};
+
+			const text = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(text, /External session: sess_subagent_agent_1234/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses external-cli log paths that escape the async directory", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-external-escape-"));
 		try {

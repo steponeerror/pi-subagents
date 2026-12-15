@@ -1038,6 +1038,14 @@ export async function runSingleStepInner(
 			onStderr: onExternalOutput,
 		});
 		const preparedExternal = prepareHerdrMachineExternalCliRun(externalInput, step.machine ? { machine: step.machine, ...(step.machineEnv ? { env: step.machineEnv } : {}) } : undefined, { localCwd: ctx.cwd });
+		// Report the same attempt-start model status a native session step reports, so
+		// external steps carry the configured model and thinking level from launch; the
+		// ZCode parser can refine both mid-run via its model-selection events.
+		ctx.onAttemptStart?.(omitUndefinedProperties({
+			model: step.model,
+			thinking: resolveEffectiveThinking(step.model, step.thinking),
+			contextLimit: findModelInfo(step.model, step.modelVerificationRegistry)?.contextWindow,
+		}));
 		const ran = await runExternalCli(preparedExternal.input);
 		const externalProcess = preparedExternal.decorateProcess(ran.externalProcess);
 		const external = step.machine ? decorateHerdrMachineResult(ran, step.machine, step.runner.adapter) : ran;
@@ -2346,7 +2354,18 @@ export async function runSubagent(
 		statusWriteCoalescer.schedule(statusPath);
 	};
 	const updateExternalProcess = (index: number, process: ExternalProcessStatus): void => {
-		requiredStatusStep(statusPayload, index).externalProcess = process;
+		const step = requiredStatusStep(statusPayload, index);
+		step.externalProcess = process;
+		if (process.endedAt !== undefined) {
+			// The external process settled, so the long-running watchdog condition no
+			// longer applies; keep needs_attention since an open attention request still
+			// needs a human look even after the process exits.
+			if (step.activityState === "active_long_running") {
+				delete step.activityState;
+				activeLongRunningSteps.delete(index);
+			}
+			syncAggregateActivityState();
+		}
 		statusPayload.lastUpdate = Date.now();
 		writeStatusPayload();
 	};
@@ -3141,7 +3160,10 @@ export async function runSubagent(
 		// Keep the model the child was observed running on; a host extension can switch it
 		// after launch, and singleResult.model only names the launch candidate.
 		setOptionalProperty(step, "model", step.model ?? singleResult.model);
-		setOptionalProperty(step, "thinking", resolveEffectiveThinking(singleResult.model, step.thinking));
+		// External-cli results carry no session model, so re-derive from the step's own
+		// observed model; otherwise the parser-reported thinking level would be wiped here.
+		const settledThinkingModel = singleResult.model ?? (singleResult.runner?.type === "external-cli" ? step.model : undefined);
+		setOptionalProperty(step, "thinking", resolveEffectiveThinking(settledThinkingModel, step.thinking));
 		setOptionalProperty(step, "requestedModel", singleResult.requestedModel);
 		setOptionalProperty(step, "contextOverflow", singleResult.contextOverflow);
 		setOptionalProperty(step, "totalCost", singleResult.totalCost);

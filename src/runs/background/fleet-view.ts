@@ -479,10 +479,11 @@ function stepStateLine(mode: SubagentRunMode, index: number | undefined, step: A
 	return parts.join(" | ");
 }
 
-function appendKnownArtifacts(lines: string[], input: { outputPaths: string[]; sessionFile?: string; eventsPath?: string; logPath?: string; resultPath?: string }): void {
+function appendKnownArtifacts(lines: string[], input: { outputPaths: string[]; sessionFile?: string; externalSessionId?: string; eventsPath?: string; logPath?: string; resultPath?: string }): void {
 	const artifacts: string[] = [];
 	for (const outputPath of input.outputPaths) artifacts.push(`Output: ${outputPath}`);
 	if (input.sessionFile) artifacts.push(`Session: ${input.sessionFile}`);
+	if (input.externalSessionId) artifacts.push(`External session: ${input.externalSessionId}`);
 	if (input.eventsPath) artifacts.push(`Events: ${input.eventsPath}`);
 	if (input.logPath) artifacts.push(`Log: ${input.logPath}`);
 	if (input.resultPath) artifacts.push(`Result: ${input.resultPath}`);
@@ -581,7 +582,7 @@ export function formatAsyncRunTranscript(status: AsyncStatus, asyncDir: string, 
 		stepStateLine(status.mode, selected.index, selected.step),
 		selected.hint,
 	].filter((line): line is string => Boolean(line));
-	appendKnownArtifacts(lines, { outputPaths: outputPaths.filter((outputPath) => fs.existsSync(outputPath)), sessionFile, eventsPath: fs.existsSync(eventsPath) ? eventsPath : undefined, logPath: fs.existsSync(logPath) ? logPath : undefined });
+	appendKnownArtifacts(lines, { outputPaths: outputPaths.filter((outputPath) => fs.existsSync(outputPath)), sessionFile, externalSessionId: selected.step?.externalProcess?.externalSessionId, eventsPath: fs.existsSync(eventsPath) ? eventsPath : undefined, logPath: fs.existsSync(logPath) ? logPath : undefined });
 
 	const warnings: string[] = [];
 	let transcriptLines: string[] = [];
@@ -593,10 +594,21 @@ export function formatAsyncRunTranscript(status: AsyncStatus, asyncDir: string, 
 		{ path: externalProcess.stdoutPath, label: "External stdout tail" },
 	] : [];
 	const runningExternal = selected.step?.status === "running" && externalProcess;
+	// A running external step's live narration lives in recentOutput (status.json);
+	// the adapter's stderr/stdout tails are fallbacks only, since they can carry
+	// launcher noise instead of what the child is actually saying. Completed and
+	// failed steps keep the transcript files first and fall back to recentOutput.
+	const runningExternalRecentOutput = runningExternal && selected.step?.recentOutput?.some((line) => line.trim().length > 0)
+		? selected.step.recentOutput.slice(-lineLimit)
+		: undefined;
+	if (runningExternalRecentOutput) {
+		transcriptLines = runningExternalRecentOutput;
+		transcriptSource = "Recent output from status.json";
+	}
 	const sources = runningExternal
 		? [...externalLogPaths, ...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" }))]
 		: [...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" })), ...externalLogPaths];
-	for (const source of sources) {
+	for (const source of runningExternalRecentOutput ? [] : sources) {
 		const outputPath = source.path;
 		const tail = readContainedTextTail(outputPath, lineLimit, [asyncDir], "output");
 		if (tail.error) warnings.push(`Output read failed for ${tail.path}: ${tail.error}`);
