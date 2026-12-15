@@ -518,7 +518,10 @@ export function createZCodeEventTranslator(input: {
 			// Legacy-stream fallback: only emit when this turn had no per-request
 			// message_end events, so turns and tokens are never counted twice.
 			if (strategy === "driver" && !emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
-			emittedPerRequestMessageEnd = false;
+			// Only the work session's turn end may re-arm the fallback: in direct mode a
+			// child-prefixed session (one ZCode itself spawned) is not the work session,
+			// and clearing the flag here would make the root turn end emit a duplicate.
+			if (isWorkSession(sessionKind)) emittedPerRequestMessageEnd = false;
 			return progress("completing", `[worker] finished (in ${childUsage.inputTokens} / out ${childUsage.outputTokens}) · finalizing…`);
 		}
 

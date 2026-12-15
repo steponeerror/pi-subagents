@@ -1002,6 +1002,30 @@ describe("async run status inspection", () => {
 		}
 	});
 
+	// Slice-11 review P2-4: a Windows-built zcode under WSL ends its lines with CRLF.
+	it("skips a ZCode built-in refresh noise tail with CRLF line endings", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-noise-tail-crlf-"));
+		try {
+			const stdoutPath = path.join(root, "external-0.stdout.log");
+			const stderrPath = path.join(root, "external-0.stderr.log");
+			fs.writeFileSync(stdoutPath, "STDOUT_SENTINEL", "utf-8");
+			fs.writeFileSync(stderrPath, "ZCode Built-in skipped (not-due)\r\n\r\nZCode Built-in skipped (not-due)\r\n", "utf-8");
+			const status: AsyncStatus = {
+				runId: "external-noise-tail-crlf", mode: "single", state: "running", startedAt: 100, currentStep: 0,
+				steps: [{
+					agent: "worker", status: "running", runner: { type: "external-cli", command: "example", args: [] } as never,
+					externalProcess: { startedAt: 100, stdoutPath, stderrPath },
+				}],
+			};
+
+			const text = formatAsyncRunTranscript(status, root, { index: 0 });
+			assert.match(text, /STDOUT_SENTINEL/);
+			assert.doesNotMatch(text, /ZCode Built-in skipped/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps an external stderr tail that mixes refresh noise with a real error", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-noise-mix-"));
 		try {

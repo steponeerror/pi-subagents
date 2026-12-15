@@ -467,6 +467,30 @@ describe("ZCode event translator", () => {
 			assert.ok(starts.length > 0);
 			assert.deepEqual(ends.map((e) => e.toolCallId), starts.map((e) => e.toolCallId));
 		});
+
+		// Slice-11 review P2-2: the per-request path was only covered on driver streams.
+		it("emits one assistant message per root model request, and none extra at turn end", () => {
+			const h = createHarness("direct");
+			h.feed({ type: "session.updated", sessionId: ROOT_SESSION, payload: { stopReason: "tool-calls", usage: USAGE, modelId: "GLM-5.4" } });
+			h.feed({ type: "session.updated", sessionId: ROOT_SESSION, payload: { stopReason: "stop", usage: { ...USAGE, inputTokens: 120, totalTokens: 130 }, content: "Done: all good" } });
+			h.feed(turnCompleted(ROOT_SESSION, "Done: all good", { ...USAGE, modelRequestCount: 2, inputTokens: 220, totalTokens: 240 }));
+			const assistantEnds = h.events.filter((e) => e.type === "message_end" && e.message?.role === "assistant");
+			assert.deepEqual(assistantEnds.map((e) => e.message.content[0]?.text), ["", "Done: all good"]);
+			assert.deepEqual(assistantEnds.map((e) => e.message.usage?.input), [100, 120]);
+			assert.equal(h.translator.finish()?.output, "Done: all good");
+		});
+
+		// Slice-11 review P2-1: a session that is not the work session must not touch the
+		// per-request flag, or the real turn end emits a second (duplicate) message.
+		it("does not let a non-work session's turn end re-arm the fallback message", () => {
+			const h = createHarness("direct");
+			h.feed({ type: "session.updated", sessionId: ROOT_SESSION, payload: { stopReason: "stop", usage: USAGE, content: "only reply" } });
+			h.feed(turnCompleted(CHILD_SESSION, "a session ZCode itself spawned", USAGE));
+			h.feed(turnCompleted(ROOT_SESSION, "only reply", USAGE));
+			const assistantEnds = h.events.filter((e) => e.type === "message_end" && e.message?.role === "assistant");
+			assert.equal(assistantEnds.length, 1);
+			assert.equal(h.translator.finish()?.output, "only reply");
+		});
 	});
 
 	describe("resume mode", () => {
