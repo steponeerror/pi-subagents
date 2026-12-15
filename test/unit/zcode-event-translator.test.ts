@@ -353,6 +353,17 @@ describe("ZCode event translator", () => {
 			assert.match(h.translator.getImmediateAbortTerminal()?.error ?? "", /210/);
 		});
 
+		it("reports the non-cached part as the assistant usage input, so pi's status line matches a native run", () => {
+			const h = createHarness("driver");
+			h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 180, cacheReadTokens: 170, outputTokens: 5 } } });
+			const assistant = h.events.filter((e) => e.type === "message_end" && e.message?.role === "assistant");
+			assert.equal(assistant.at(-1)?.message?.usage?.input, 10, "inputTokens includes cache hits; pi counts fresh input only");
+			assert.equal(assistant.at(-1)?.message?.usage?.cacheRead, 170);
+			assert.equal(assistant.at(-1)?.message?.usage?.output, 5);
+			// The usage-budget guard keeps the full-prompt reading of the same record.
+			assert.equal(h.translator.getUsage().child.inputTokens, 180);
+		});
+
 		it("rejects an unsupported toolBudget instead of silently ignoring it", async () => {
 			const { toolBudgetUnsupportedError } = await import("../../src/runs/shared/zcode-event-translator.ts");
 			assert.match(toolBudgetUnsupportedError({ requests: 5 }), /unsupported/i);

@@ -469,10 +469,18 @@ export function createZCodeEventTranslator(input: {
 
 	const assistantUsage = (usage: Record<string, unknown> | undefined): ChildMessage["usage"] => {
 		if (!usage) return undefined;
+		// ZCode's inputTokens is the full prompt and already contains cacheReadTokens
+		// (wire capture 2026-12-14). Pi's usage.input is the fresh part only and
+		// cacheRead is reported separately, so passing inputTokens through made a
+		// ZCode run look ~10x more expensive than a native run on the status line
+		// (2026-12-15: a 25-request scout read 877.8K vs 65K fresh). The budget
+		// guard below still reads the full-prompt buckets, unchanged.
+		const inputTokens = finiteNumber(usage.inputTokens) ?? 0;
+		const cacheReadTokens = finiteNumber(usage.cacheReadTokens) ?? 0;
 		return {
-			input: finiteNumber(usage.inputTokens) ?? 0,
+			input: Math.max(0, inputTokens - cacheReadTokens),
 			output: finiteNumber(usage.outputTokens) ?? 0,
-			cacheRead: finiteNumber(usage.cacheReadTokens) ?? 0,
+			cacheRead: cacheReadTokens,
 			cacheWrite: finiteNumber(usage.cacheWriteTokens) ?? 0,
 		};
 	};
