@@ -1,0 +1,232 @@
+/**
+ * Slice-2 test 5 (end to end): a follow-up on a completed ZCode run starts a
+ * NEW run that resumes the SAME ZCode session via `--resume`, leaves the first
+ * run untouched, and a repeated identical submit reports the existing run
+ * instead of launching a third one.
+ *
+ * Red until `zcodeFollowUpRequestDigest`/`zcodeFollowUpRunId` exist and the
+ * dispatch path accepts the `zcodeFollowUp` param.
+ */
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { clearExternalCliPreflightCacheForTests } from "../../src/runs/shared/external-cli-preflight.ts";
+import { zcodeFollowUpRequestDigest, zcodeFollowUpRunId } from "../../src/runs/shared/zcode-adapter.ts";
+import { createSubagentExecutor } from "../../src/runs/foreground/subagent-executor.ts";
+import type { SubagentState } from "../../src/shared/types.ts";
+import { ASYNC_DIR, executeAsyncSingle, installAsyncExecutionHooks, readStatus, waitForAsyncResultFile, waitForAsyncState } from "../support/async-execution-fixture.ts";
+import type { AsyncStatusPayload } from "../support/async-execution-fixture.ts";
+import { writeNodeCommand } from "../support/node-command.ts";
+import type { AgentConfig } from "../../src/agents/agents.ts";
+
+/**
+ * The fake CLI's session id. Deliberately WITHOUT the `sess_subagent_agent_`
+ * worker prefix: a plain first run is a root ZCode session, and the translator
+ * records the root id as the run's external session id (worker-prefixed ids
+ * classify as child sessions and are not recorded in direct mode).
+ */
+const ROOT_SESSION = "sess_root_zc_follow_e2e";
+const HELP = "Usage: zcode [options] --prompt --cwd --mode --disallowed-tools --agent-always-background --attach --resume --no-color";
+const FOLLOW_UP = "Was the handoff review correct? Check the follow-up.";
+
+const tempDirs: string[] = [];
+function tempDir(prefix = "zc-follow-e2e-"): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+afterEach(() => {
+	clearExternalCliPreflightCacheForTests();
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+});
+
+/** A fake zcode whose real-launch behavior is a caller-supplied script body. */
+function writeFakeZcode(dir: string, launchBody: string): string {
+	fs.mkdirSync(dir, { recursive: true });
+	return writeNodeCommand(dir, "zcode", `
+		const args = process.argv.slice(1);
+		if (args.includes("--version")) { process.stdout.write("4.2.0"); process.exit(0); }
+		if (args.includes("--help")) { process.stdout.write(${JSON.stringify(HELP)}); process.exit(0); }
+		let stdin = ""; process.stdin.on("data", (c) => { stdin += c; });
+		process.stdin.on("end", () => {
+			${launchBody}
+		});
+	`);
+}
+
+/** Fake zcode body: records its argv + prompt, then replays a resumed session. */
+function resumeBody(evidence: string): string {
+	return `
+		const fsMod = require("node:fs");
+		const argv = process.argv.slice(1);
+		fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ argv, prompt: argv[argv.indexOf("--prompt") + 1] ?? null }) + "\\n");
+		process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: ${JSON.stringify(ROOT_SESSION)}, payload: {} }) + "\\n");
+		process.stdout.write(JSON.stringify({ type: "turn.completed", sessionId: ${JSON.stringify(ROOT_SESSION)}, payload: { response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } } }) + "\\n");
+		process.stdout.write(JSON.stringify({ type: "result", sessionId: ${JSON.stringify(ROOT_SESSION)}, response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
+		process.exit(0);
+	`;
+}
+
+interface LaunchRecord { argv: string[]; prompt: string | null }
+
+function readEvidence(evidence: string): LaunchRecord[] {
+	return fs.existsSync(evidence)
+		? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as LaunchRecord)
+		: [];
+}
+
+interface StepStatus {
+	externalProcess?: { externalSessionId?: string };
+}
+
+function readSteps(id: string): StepStatus[] {
+	const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: StepStatus[] } | null;
+	return status?.steps ?? [];
+}
+
+function makeAgent(name: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
+	return {
+		name,
+		description: `Test agent: ${name}`,
+		systemPrompt: "",
+		systemPromptMode: "replace",
+		inheritGlobalContext: false,
+		inheritProjectContext: false,
+		inheritSkills: false,
+		...overrides,
+	};
+}
+
+function zcAgent(command: string): AgentConfig {
+	return makeAgent("zc", { systemPrompt: "You are a test agent.", runner: { type: "external-cli", adapter: "zcode", command, strategy: "direct" } } as never);
+}
+
+// Executor harness stand-ins, copied from test/unit/nested-control.test.ts.
+function createState(): SubagentState {
+	return {
+		baseCwd: "",
+		currentSessionId: null,
+		asyncJobs: new Map(),
+		foregroundRuns: new Map(),
+		foregroundControls: new Map(),
+		lastForegroundControlId: null,
+		pendingForegroundControlNotices: new Map(),
+		cleanupTimers: new Map(),
+		lastUiContext: null,
+		poller: null,
+		completionSeen: new Map(),
+		watcher: null,
+		watcherRestartTimer: null,
+		resultFileCoalescer: { schedule: () => false, clear: () => {} },
+	};
+}
+
+function createExecutor(state: SubagentState, agents: Array<Record<string, unknown>>) {
+	return createSubagentExecutor({
+		pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName() { return "parent"; } } as never,
+		state,
+		config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} } as never,
+		asyncByDefault: false,
+		tempArtifactsDir: os.tmpdir(),
+		getSubagentSessionRoot: (parentSessionFile: string | null) => parentSessionFile ? path.join(path.dirname(parentSessionFile), path.basename(parentSessionFile, ".jsonl")) : os.tmpdir(),
+		expandTilde: (value: string) => value,
+		discoverAgents: () => ({ agents: agents as never }),
+		allowMutatingManagementActions: true,
+	});
+}
+
+function ctx(root: string) {
+	return {
+		cwd: root,
+		hasUI: false,
+		sessionManager: { getSessionId() { return "session-1"; }, getSessionFile() { return null; } },
+		modelRegistry: { getAvailable() { return []; } },
+	} as never;
+}
+
+function text(result: { content: Array<{ text?: string }> }): string {
+	return result.content[0]?.text ?? "";
+}
+
+describe("ZCode follow-up starts a new run on the same ZCode session", () => {
+	installAsyncExecutionHooks();
+
+	it("resumes the recorded session in a new run, keeps the first run intact, and deduplicates a repeat", async () => {
+		const dir = tempDir();
+		const evidence = path.join(dir, "argv.jsonl");
+		const command = writeFakeZcode(path.join(dir, "bin"), resumeBody(evidence));
+		const cwd = tempDir("zc-follow-e2e-cwd-");
+		const launchOptions = (id: string, task: string, followUp?: { sourceRunId: string; sourceStepIndex: number; sessionId: string }) => ({
+			agent: "zc",
+			task,
+			...(followUp ? { zcodeFollowUp: followUp } : {}),
+			agentConfig: zcAgent(command),
+			ctx: { pi: { events: { emit() {} } }, cwd, currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+
+		// Run 1: a plain completed ZCode run against the fake CLI.
+		const firstId = `zc-follow-first-${Date.now().toString(36)}`;
+		const first = executeAsyncSingle(firstId, launchOptions(firstId, "Review the handoff and reply done."));
+		assert.equal(first.isError, undefined, first.content[0]?.text ?? "first launch failed");
+		await waitForAsyncResultFile(firstId, 15_000);
+		// The runner writes the result file before its final status write; the external
+		// process's exit (updateExternalProcess) and the runner process's own close
+		// (processTerminal.state "observed") can each land one more status write after even
+		// that, so the byte snapshot below waits for all three markers.
+		const settled = (status: AsyncStatusPayload) => status.endedAt !== undefined && status.steps?.[0]?.externalProcess?.endedAt !== undefined && status.processTerminal?.state === "observed";
+		await waitForAsyncState(firstId, settled, 15_000);
+		const firstSteps = readSteps(firstId);
+		const sessionId = firstSteps[0]?.externalProcess?.externalSessionId;
+		assert.ok(sessionId, `first run recorded no external session id: ${JSON.stringify(firstSteps)}`);
+		const status1Path = path.join(ASYNC_DIR, firstId, "status.json");
+		const status1Before = fs.readFileSync(status1Path);
+
+		// Run 2: the follow-up, under the digest-derived run id.
+		const followUp = { sourceRunId: firstId, sourceStepIndex: 0, sessionId };
+		const digest = zcodeFollowUpRequestDigest({ sourceRunId: firstId, sourceStepIndex: 0, sessionId, followUp: FOLLOW_UP });
+		const followUpId = zcodeFollowUpRunId(digest);
+		assert.notEqual(followUpId, firstId, "the follow-up must run under a NEW run id");
+		const second = executeAsyncSingle(followUpId, launchOptions(followUpId, FOLLOW_UP, followUp));
+		assert.equal(second.isError, undefined, second.content[0]?.text ?? "follow-up launch failed");
+		assert.equal(second.details?.asyncId, followUpId);
+		await waitForAsyncResultFile(followUpId, 15_000);
+		await waitForAsyncState(followUpId, settled, 15_000);
+
+		// The second launch resumes the SAME ZCode session with the follow-up prompt.
+		const records = readEvidence(evidence);
+		assert.equal(records.length, 2, `expected exactly two fake-zcode launches, got ${records.length}`);
+		assert.ok(!records[0]!.argv.includes("--resume"), "the first run must launch without --resume");
+		const resumed = records[1]!;
+		assert.ok(resumed.argv.includes("--resume"), `resumed launch must pass --resume, got: ${JSON.stringify(resumed.argv)}`);
+		assert.equal(resumed.argv[resumed.argv.indexOf("--resume") + 1], sessionId);
+		assert.ok(resumed.argv.includes("--prompt"), `resumed launch must pass --prompt, got: ${JSON.stringify(resumed.argv)}`);
+	assert.ok((resumed.prompt ?? "").includes("You are a test agent."), "the agent system prompt travels inside the follow-up prompt");
+	assert.ok((resumed.prompt ?? "").includes(FOLLOW_UP), "the follow-up text travels in the prompt");
+	// The step-level zcodeFollowUp fields have no durable copy on disk (the runner
+	// child deletes its config right after reading it); the `--resume` argv above
+	// is their observable trail, produced solely from step.zcodeFollowUp.sessionId.
+	assert.equal(readSteps(followUpId)[0]?.externalProcess?.externalSessionId, sessionId, "the resumed run records the SAME ZCode session id");
+
+		// The first run's status is untouched byte for byte.
+		const status1After = fs.readFileSync(status1Path);
+		if (!status1Before.equals(status1After)) {
+			const before = JSON.parse(status1Before.toString("utf-8")) as Record<string, unknown>;
+			const after = JSON.parse(status1After.toString("utf-8")) as Record<string, unknown>;
+			const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+			assert.fail(`the first run's status.json must stay byte-identical; differing keys: ${changed.join(", ")}\nbefore: ${status1Before.toString("utf-8").slice(0, 1500)}\nafter: ${status1After.toString("utf-8").slice(0, 1500)}`);
+		}
+
+		// Run 3: the same follow-up submitted again reports the existing run.
+		const executor = createExecutor(createState(), [zcAgent(command) as unknown as Record<string, unknown>]);
+		const repeated = await executor.execute("resume", { action: "resume", id: firstId, message: FOLLOW_UP }, new AbortController().signal, undefined, ctx(cwd));
+		assert.equal(repeated.isError, undefined, text(repeated));
+		assert.match(text(repeated), /already exists/);
+		assert.equal(repeated.details?.asyncId, followUpId);
+		assert.equal(readEvidence(evidence).length, 2, "the repeated submit must not launch the fake zcode again");
+	});
+});

@@ -983,6 +983,8 @@ export async function runSingleStepInner(
 				...(step.zcodeUsageBudget ? { usageBudget: step.zcodeUsageBudget } : {}),
 				...(step.tools ? { tools: step.tools } : {}),
 				...(step.runner.strategy ? { strategy: step.runner.strategy } : {}),
+				// A ZCode follow-up continues the recorded session instead of opening a new one.
+				...(step.zcodeFollowUp ? { resumeSessionId: step.zcodeFollowUp.sessionId } : {}),
 				...(step.runner.contextWindow !== undefined ? { contextWindow: step.runner.contextWindow } : {}),
 				inheritProjectContext: step.inheritProjectContext,
 				...(step.toolBudget ? { toolBudget: step.toolBudget } : {}),

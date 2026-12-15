@@ -771,3 +771,99 @@ describe("ZCode single-launch dispatch", () => {
 		assert.equal(status.activityState, undefined, "run-level activity state must not linger after the last external step settles");
 	});
 });
+
+describe("ZCode follow-up dispatch", () => {
+	installAsyncExecutionHooks();
+
+	/** Fake zcode body: records its argv + prompt, then replays a resumed session. */
+	function resumeBody(evidence: string): string {
+		return `
+			const fsMod = require("node:fs");
+			const argv = process.argv.slice(1);
+			fsMod.appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ argv, prompt: argv[argv.indexOf("--prompt") + 1] ?? null }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: ${JSON.stringify(CHILD_SESSION)}, payload: {} }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "turn.completed", sessionId: ${JSON.stringify(CHILD_SESSION)}, payload: { response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } } }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "result", sessionId: ${JSON.stringify(CHILD_SESSION)}, response: "Resumed answer.", resultType: "success", usage: { inputTokens: 10, outputTokens: 5 } }) + "\\n");
+			process.exit(0);
+		`;
+	}
+
+	async function readEvidence(evidence: string): Promise<Array<{ argv: string[]; prompt: string | null }>> {
+		return fs.existsSync(evidence)
+			? fs.readFileSync(evidence, "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { argv: string[]; prompt: string | null })
+			: [];
+	}
+
+	it("carries a zcodeFollowUp param onto the launched step and omits it otherwise", async () => {
+		const dir = tempDir("zc-follow-step-");
+		const evidence = path.join(dir, "argv.jsonl");
+		const command = writeFakeZcode(path.join(dir, "bin"), resumeBody(evidence));
+		const followUp = { sourceRunId: "zc-follow-source", sourceStepIndex: 0, sessionId: CHILD_SESSION };
+		const id = `zc-follow-step-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Was the follow-up question answered?",
+			zcodeFollowUp: followUp,
+			agentConfig: makeAgent("zc", { systemPrompt: "You are a test agent.", runner: { type: "external-cli", adapter: "zcode", command, strategy: "direct" } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-follow-step-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(id, 15_000);
+
+		const plainId = `zc-follow-plain-${Date.now().toString(36)}`;
+		const plain = executeAsyncSingle(plainId, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { systemPrompt: "You are a test agent.", runner: { type: "external-cli", adapter: "zcode", command, strategy: "direct" } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-follow-plain-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(plain.isError, undefined, plain.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(plainId, 15_000);
+
+		// The step's follow-up fields have no durable copy: the runner child deletes
+		// its config file right after reading it. Their observable trail is the
+		// launched argv -- `--resume` is produced solely from step.zcodeFollowUp.sessionId.
+		const records = await readEvidence(evidence);
+		assert.equal(records.length, 2, `expected exactly two fake-zcode launches, got ${JSON.stringify(records)}`);
+		const resumed = records[0]!.argv.includes("--resume") ? records[0] : records[1];
+		const plainLaunch = resumed === records[0] ? records[1] : records[0];
+		assert.ok(resumed!.argv.includes("--resume"), `the follow-up launch must pass --resume, got: ${JSON.stringify(resumed!.argv)}`);
+		assert.equal(resumed!.argv[resumed!.argv.indexOf("--resume") + 1], CHILD_SESSION);
+		assert.ok(plainLaunch && !plainLaunch.argv.includes("--resume"), `a plain launch must carry no follow-up fields, got: ${JSON.stringify(plainLaunch.argv)}`);
+	});
+
+	it("passes --resume with the session id and the follow-up prompt when the step carries zcodeFollowUp", async () => {
+		const dir = tempDir("zc-follow-launch-");
+		const evidence = path.join(dir, "argv.jsonl");
+		const command = writeFakeZcode(path.join(dir, "bin"), resumeBody(evidence));
+		const followUp = { sourceRunId: "zc-follow-source", sourceStepIndex: 0, sessionId: CHILD_SESSION };
+		const id = `zc-follow-launch-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Was the handoff review correct? Check the follow-up.",
+			zcodeFollowUp: followUp,
+			agentConfig: makeAgent("zc", { systemPrompt: "You are a test agent.", runner: { type: "external-cli", adapter: "zcode", command, strategy: "direct" } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-follow-launch-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		await waitForAsyncResultFile(id, 15_000);
+
+		const records = await readEvidence(evidence);
+		const launch = records.find((record) => record.argv.includes("--mode"));
+		assert.ok(launch, `fake zcode recorded no real launch: ${JSON.stringify(records)}`);
+		assert.ok(launch.argv.includes("--resume"), `resumed launch must pass --resume, got: ${JSON.stringify(launch.argv)}`);
+		assert.equal(launch.argv[launch.argv.indexOf("--resume") + 1], CHILD_SESSION);
+		assert.ok(launch.argv.includes("--prompt"), `resumed launch must pass --prompt, got: ${JSON.stringify(launch.argv)}`);
+		assert.ok((launch.prompt ?? "").includes("You are a test agent."), "the agent system prompt travels inside the follow-up prompt");
+		assert.ok((launch.prompt ?? "").includes("Was the handoff review correct?"), "the follow-up text travels in the prompt");
+	});
+});

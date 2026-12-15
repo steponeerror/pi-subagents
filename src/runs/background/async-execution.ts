@@ -367,6 +367,12 @@ interface AsyncSingleParams {
 		requestId: string;
 		requestDigest: string;
 	};
+	/** ZCode follow-up provenance: resumes the recorded ZCode session (slice 2). */
+	zcodeFollowUp?: {
+		sourceRunId: string;
+		sourceStepIndex: number;
+		sessionId: string;
+	};
 	extensionBindings?: ExtensionBindings;
 }
 
@@ -2321,6 +2327,7 @@ export function executeAsyncSingle(
 						...(!externalRunner && machine && params.reads !== undefined ? { remoteReads: params.reads } : {}),
 						...(machineEnv ? { machineEnv } : {}),
 						...(params.externalJobFollowUp ? { externalJobFollowUp: params.externalJobFollowUp } : {}),
+						...(params.zcodeFollowUp ? { zcodeFollowUp: params.zcodeFollowUp } : {}),
 						...(params.context ? { context: params.context } : {}),
 						cwd: machine?.cwd ?? runnerCwd,
 						requestedCwd: machine?.cwd ?? params.requestedCwd ?? runnerCwd,

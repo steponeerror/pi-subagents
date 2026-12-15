@@ -92,7 +92,7 @@ import {
 	resolveSubagentResultStatus,
 	stripDetailsOutputsForIntercomReceipt,
 } from "../../intercom/result-intercom.ts";
-import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, readAsyncRecoveryDescriptor, resolveAsyncResumeTarget, resolveAsyncRunLocation, resolveResumeCwd } from "../background/async-resume.ts";
+import { applySteeringRecoveryAgentConfig, asyncReviveRequiresRecoveryDescriptor, buildRevivedAsyncTask, readAsyncRecoveryDescriptor, resolveAsyncResumeTarget, resolveAsyncRunLocation, resolveResumeCwd, type AsyncResumeTarget } from "../background/async-resume.ts";
 import { closeSteerInbox, consumeSteerRequests, deliverInterruptRequest, readRevivalBriefs, requestAsyncSteer, watchAsyncControlInbox, type SteerDeliveryMode, type SteerRequest } from "../background/control-channel.ts";
 import { createSteeringStatus, recordSteeringRequest, steeringStatus, updateSteeringTarget, waitForSteeringAction } from "../background/steering.ts";
 import { canQueueRetainedAsyncFollowUp, steerAsyncRun } from "./async-steering-action.ts";
@@ -121,6 +121,7 @@ import { inspectSubagentStatus } from "../background/run-status.ts";
 import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
+import { isZCodeAdapterId, zcodeFollowUpRequestDigest, zcodeFollowUpRunId } from "../shared/zcode-adapter.ts";
 import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement } from "../shared/herdr-machine.ts";
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
@@ -2017,6 +2018,170 @@ async function resumeExternalJobFollowUp(input: {
 	return externalJobFollowUpStarted({ sourceRunId: input.target.runId, runId: result.details.asyncId ?? runId, asyncDir: result.details.asyncDir ?? asyncDir, interactive: input.ctx.hasUI });
 }
 
+function zcodeFollowUpStarted(input: { sourceRunId: string; runId: string; asyncDir: string; duplicate?: boolean; interactive: boolean }): AgentToolResult<Details> {
+	const lines = [
+		input.duplicate ? `ZCode follow-up already exists for ${input.sourceRunId}.` : `Started ZCode follow-up for ${input.sourceRunId}.`,
+		`Follow-up run: ${input.runId}`,
+		`Async dir: ${input.asyncDir}`,
+		`Status if needed: ${toolCall("subagent_status", { id: input.runId })}`,
+	];
+	return { content: [{ type: "text", text: formatAsyncStartedMessage(lines.join("\n"), input.interactive) }], details: { mode: "single", results: [], asyncId: input.runId, asyncDir: input.asyncDir } };
+}
+
+/**
+ * The ZCode follow-up target checks, in refusal order. Each message names the
+ * run and the way out, because subagent_resume refuses closed rather than
+ * resuming a session the current agent definition or machine can no longer
+ * continue. Returns undefined when the target may resume.
+ */
+export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget, "runId" | "state" | "runner" | "externalProcess">; baseAgentConfig: AgentConfig }): string | undefined {
+	const target = input.target;
+	if (target.runner?.type !== "external-cli") return "External runners do not persist Pi sessions and cannot be resumed.";
+	const runner = normalizeExternalCliRunnerStatus(target.runner);
+	if (!runner) return "External runners do not persist Pi sessions and cannot be resumed.";
+	if (!isZCodeAdapterId(runner.adapter.id)) return `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason}`;
+	if (target.state === "running" || target.state === "queued") return `ZCode run '${target.runId}' is still running. Wait for it to finish, then use subagent_resume.`;
+	if (runner.machine) return `ZCode run '${target.runId}' ran on another machine, and a resumed ZCode session must launch where its session lives. Start a new run instead.`;
+	// The normalized runner drops contextWindow (the child never sees it), so read the raw recorded runner.
+	if ((target.runner as { contextWindow?: unknown }).contextWindow !== undefined) return `ZCode run '${target.runId}' pinned runner.contextWindow, which a resumed session cannot honor: the session keeps the model saved inside it. Start a new run instead.`;
+	if (!target.externalProcess?.externalSessionId) return `ZCode run '${target.runId}' recorded no external session id, so there is no ZCode session to resume. Start a new run instead.`;
+	const base = input.baseAgentConfig.runner;
+	if (base?.type !== "external-cli") return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' no longer declares an external-cli runner. Start a new run instead.`;
+	if (base.adapter !== runner.adapter.id) return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' now uses external adapter '${base.adapter}' instead of the recorded '${runner.adapter.id}'. Start a new run instead.`;
+	if (base.command !== runner.command) return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' now runs command '${base.command}' instead of the recorded '${runner.command}'. Start a new run instead, or update the agent definition first.`;
+	return undefined;
+}
+
+async function resumeZCodeFollowUp(input: {
+	target: AsyncResumeTarget;
+	followUp: string;
+	requestedTimeout: Pick<SubagentParamsLike, "timeoutMs" | "maxRuntimeMs">;
+	acceptance?: SubagentParamsLike["acceptance"];
+	outputSchema?: SubagentParamsLike["outputSchema"];
+	baseAgentConfig: AgentConfig;
+	effectiveCwd: string;
+	requestCwd: string;
+	ctx: ExtensionContext;
+	deps: ExecutorDeps;
+	parentModel?: ParentModel;
+	modelScope?: ModelScopeConfig;
+	intercomBridge: IntercomBridgeState;
+	parentSessionFile: string | null;
+	absoluteDeadlineAt?: number;
+}): Promise<AgentToolResult<Details>> {
+	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
+		return { content: [{ type: "text", text: `ZCode run '${input.target.runId}' is still running. Wait for it to finish, then use subagent_resume.` }], isError: true, details: { mode: "management", results: [] } };
+	}
+	const runner = input.target.runner;
+	const sessionId = input.target.externalProcess?.externalSessionId;
+	if (runner?.type !== "external-cli" || !sessionId) return { content: [{ type: "text", text: `ZCode run '${input.target.runId}' recorded no external session id, so there is no ZCode session to resume. Start a new run instead.` }], isError: true, details: { mode: "management", results: [] } };
+
+	const requestDigest = zcodeFollowUpRequestDigest({ sourceRunId: input.target.runId, sourceStepIndex: input.target.index, sessionId, followUp: input.followUp });
+	const runId = zcodeFollowUpRunId(requestDigest);
+	// A child launches the follow-up under its nested route, so look for an earlier one where it would be.
+	const nestedRoute = inheritedNestedRoute(input.deps);
+	const runRoots = nestedRoute ? nestedRunScope(nestedRoute.rootRunId) : { asyncDirRoot: DIRS.async, resultsDir: DIRS.results };
+	const asyncDir = path.join(runRoots.asyncDirRoot, runId);
+	const currentSessionId = input.deps.state.currentSessionId;
+	if (!currentSessionId) return { content: [{ type: "text", text: "ZCode follow-up requires an active parent session." }], isError: true, details: { mode: "management", results: [] } };
+	if (fs.existsSync(asyncDir) || fs.existsSync(resultFilePath(runRoots.resultsDir, runId))) {
+		return zcodeFollowUpStarted({ sourceRunId: input.target.runId, runId, asyncDir, duplicate: true, interactive: input.ctx.hasUI });
+	}
+
+	const depthState = checkSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime);
+	if (depthState.blocked) {
+		return { content: [{ type: "text", text: `Nested subagent resume blocked (depth=${depthState.depth}, max=${depthState.maxDepth}). Complete the follow-up directly instead.` }], isError: true, details: { mode: "management", results: [] } };
+	}
+	const topLevelResume = depthState.depth === 0 && !inheritedNestedRoute(input.deps) && !input.deps.state.workflowControllers?.has(input.target.runId);
+	const requested = input.requestedTimeout.timeoutMs === undefined && input.requestedTimeout.maxRuntimeMs === undefined ? { timeoutMs: input.baseAgentConfig.defaultTimeoutMs } : input.requestedTimeout;
+	const followUpTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(requested, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true);
+	if (followUpTimeout.error) return { content: [{ type: "text", text: followUpTimeout.error }], isError: true, details: { mode: "management", results: [] } };
+	// The source run no longer occupies a capacity slot (it finished), so the follow-up
+	// moves the source run's slot instead of acquiring a fresh one.
+	let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
+	try {
+		activeAsyncCapacity = topLevelResume ? transferActiveAsyncCapacity({
+			sessionId: currentSessionId,
+			limit: resolveMaxActiveAsyncRunsPerSession(input.deps.config.maxActiveAsyncRunsPerSession),
+			sourceRunId: input.target.runId,
+			runId,
+			asyncDir,
+		}, { abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(input.deps.config.capacity?.abandonedSlotReleaseAfterMs) }) : undefined;
+	} catch (error) {
+		if (error instanceof ActiveAsyncCapacityError) return { content: [{ type: "text", text: error.message }], isError: true, details: { mode: "single", results: [], activeAsyncCapacity: error.snapshot } };
+		return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "single", results: [] } };
+	}
+
+	const acceptanceErrors = validateExecutionAcceptance({ acceptance: input.acceptance, outputSchema: input.outputSchema });
+	if (acceptanceErrors.length > 0) {
+		activeAsyncCapacity?.rollback();
+		return { content: [{ type: "text", text: `Cannot resume: ${acceptanceErrors.join(" ")}` }], isError: true, details: { mode: "management", results: [] } };
+	}
+	const artifactConfig: ArtifactConfig = omitUndefinedProperties({ ...DEFAULT_ARTIFACT_CONFIG, enabled: true, dir: input.deps.config.artifactDir ?? DEFAULT_ARTIFACT_CONFIG.dir });
+	const artifactsDir = getArtifactsDir(input.parentSessionFile, input.effectiveCwd, artifactConfig.dir);
+	const parentModel = input.parentModel;
+	const agentConfig: AgentConfig = { ...input.baseAgentConfig };
+	const result = await executeAsyncSingle(runId, compactOptional<Parameters<typeof executeAsyncSingle>[1]>({
+		agent: input.target.agent,
+		label: revivedChildLabel(input.target),
+		task: buildRevivedAsyncTask(input.target, input.followUp),
+		goal: input.followUp,
+		agentConfig,
+		recoveryAgentConfig: agentConfig,
+		ctx: compactOptional<Parameters<typeof executeAsyncSingle>[1]["ctx"]>({
+			pi: input.deps.pi,
+			cwd: input.requestCwd,
+			currentSessionId,
+			parentSessionId: input.ctx.sessionManager.getSessionId() ?? undefined,
+			parentSessionFile: input.ctx.sessionManager.getSessionFile() ?? undefined,
+			currentModelProvider: parentModel?.provider,
+			parentProviderRegistry: input.ctx.modelRegistry,
+			currentModel: parentModel,
+			scopedModelIds: scopedModelIdsFromContext(input.ctx),
+			knownProviders: knownModelProviders(input.ctx.modelRegistry),
+			modelScope: input.modelScope,
+			modelResponseAliases: input.deps.config.modelResponseAliases,
+			runnerLaunchers: input.deps.config.runnerLaunchers,
+			interactive: input.ctx.hasUI,
+			permissions: input.deps.config.permissions,
+			childRuntime: input.deps.childRuntime,
+			projectTrusted: sessionProjectTrust(input.ctx),
+		}),
+		cwd: input.effectiveCwd,
+		artifactsDir,
+		artifactConfig,
+		shareEnabled: false,
+		...(input.parentSessionFile ? { sessionRoot: input.deps.getSubagentSessionRoot(input.parentSessionFile) } : {}),
+		modelOverride: input.target.model,
+		thinkingOverride: input.target.thinking,
+		maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
+		worktreeSetupHook: input.deps.config.worktreeSetupHook,
+		worktreeSetupHookTimeoutMs: input.deps.config.worktreeSetupHookTimeoutMs,
+		worktreeBaseDir: input.deps.config.worktreeBaseDir,
+		worktreeProvider: input.deps.config.worktreeProvider,
+		worktreeBranchPrefix: input.deps.config.worktreeBranchPrefix,
+		controlConfig: resolveControlConfig(input.deps.config.control, undefined),
+		controlIntercomTarget: input.intercomBridge.active ? input.intercomBridge.orchestratorTarget : undefined,
+		childIntercomTarget: input.intercomBridge.active ? (agent, index) => resolveSubagentIntercomTarget(runId, agent, index) : undefined,
+		availableModels: input.ctx.modelRegistry.getAvailable().map(toModelInfo),
+		outputBaseDir: resolveSingleRunOutputBaseDir(input.deps, artifactsDir, runId),
+		...(input.acceptance !== undefined ? { acceptance: input.acceptance } : {}),
+		// outputSchema false means "no schema" (the external contract sets structuredOutput: false).
+		...(input.outputSchema ? { structuredOutputSchema: input.outputSchema } : {}),
+		...(input.absoluteDeadlineAt !== undefined ? { absoluteDeadlineAt: input.absoluteDeadlineAt } : {}),
+		...(followUpTimeout.timeoutMs !== undefined ? { timeoutMs: followUpTimeout.timeoutMs } : {}),
+		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(input.ctx.sessionManager.getSessionId() ?? undefined),
+		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
+		activeAsyncCapacity,
+		zcodeFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, sessionId },
+	}));
+	if (result.isError) {
+		activeAsyncCapacity?.rollback();
+		return result;
+	}
+	return zcodeFollowUpStarted({ sourceRunId: input.target.runId, runId: result.details.asyncId ?? runId, asyncDir: result.details.asyncDir ?? asyncDir, interactive: input.ctx.hasUI });
+}
+
 function resolveRequestedResumeTarget(params: SubagentParamsLike, deps: ExecutorDeps, parentSessionFile: string | null): ResumeSourceTarget | { kind: "live-nested"; target: ResolvedSubagentRunId & { kind: "nested" } } {
 	const requestedId = params.id ?? params.runId;
 	const resolutionDeps = omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps) });
@@ -2185,8 +2350,13 @@ async function resumeAsyncRun(input: {
 				: currentDigest !== requiredLauncher.definitionDigest ? `has digest ${currentDigest}` : undefined;
 		if (now) return refuse(`Cannot resume: run '${target.runId}' was launched requiring launcher '${requiredLauncher.name}' and agent definition ${requiredLauncher.definitionDigest}; agent '${target.agent}' now ${now}.`);
 	}
-	if (target.source === "async" && target.runner?.type === "external-cli") {
-		const runner = normalizeExternalCliRunnerStatus(target.runner);
+	// ZCode is the one external-cli adapter whose CLI persists its own resumable
+	// session; its follow-up runs through resumeZCodeFollowUp below instead.
+	// The recorded runner.adapter is a descriptor object ({ id, version, executionMode }); the
+	// adapter id only exists in normalized form.
+	const externalCliStatusRunner = target.source === "async" && target.runner?.type === "external-cli" ? normalizeExternalCliRunnerStatus(target.runner) : undefined;
+	if (target.source === "async" && target.runner?.type === "external-cli" && !isZCodeAdapterId(externalCliStatusRunner?.adapter.id)) {
+		const runner = externalCliStatusRunner;
 		const message = runner
 			? `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason}`
 			: "External runners do not persist Pi sessions and cannot be resumed.";
@@ -2211,6 +2381,32 @@ async function resumeAsyncRun(input: {
 			target,
 			followUp,
 			requestedTimeout: { timeoutMs: input.params.timeoutMs, maxRuntimeMs: input.params.maxRuntimeMs },
+			baseAgentConfig,
+			effectiveCwd,
+			requestCwd: input.requestCwd,
+			ctx: input.ctx,
+			deps: input.deps,
+			parentModel: input.parentModel,
+			modelScope,
+			intercomBridge,
+			parentSessionFile,
+			absoluteDeadlineAt: input.absoluteDeadlineAt,
+		});
+		const resumedRunId = resumed.details.runId ?? resumed.details.asyncId;
+		if (!resumed.isError && resumedRunId) input.onLaunch?.({ agent: target.agent, async: true, runId: resumedRunId });
+		return resumed;
+	}
+
+	if (target.source === "async" && target.runner?.type === "external-cli" && isZCodeAdapterId(externalCliStatusRunner?.adapter.id)) {
+		if (attachChain) return { content: [{ type: "text", text: "ZCode follow-up does not support chain attachment. Use subagent_resume with message instead." }], isError: true, details: { mode: "management", results: [] } };
+		const zcodeError = zcodeFollowUpTargetError({ target, baseAgentConfig });
+		if (zcodeError) return { content: [{ type: "text", text: zcodeError }], isError: true, details: { mode: "management", results: [] } };
+		const resumed = await resumeZCodeFollowUp({
+			target,
+			followUp,
+			requestedTimeout: { timeoutMs: input.params.timeoutMs, maxRuntimeMs: input.params.maxRuntimeMs },
+			acceptance: input.params.acceptance,
+			outputSchema: input.params.outputSchema,
 			baseAgentConfig,
 			effectiveCwd,
 			requestCwd: input.requestCwd,

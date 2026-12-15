@@ -23,6 +23,12 @@ export interface RunnerSubagentStep {
 		requestId: string;
 		requestDigest: string;
 	};
+	/** ZCode follow-up provenance: this step resumes the recorded ZCode session instead of starting a fresh one. */
+	zcodeFollowUp?: {
+		sourceRunId: string;
+		sourceStepIndex: number;
+		sessionId: string;
+	};
 	context?: "fresh" | "fork";
 	importAsyncRoot?: {
 		runId: string;

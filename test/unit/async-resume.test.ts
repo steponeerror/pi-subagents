@@ -1348,4 +1348,33 @@ describe("async resume lookup", () => {
 		assert.match(task, /Original session file: \/tmp\/session\.jsonl/);
 		assert.match(task, /Follow-up:\nWhat changed\?/);
 	});
+
+	it("carries the recorded externalProcess of an external-cli step onto the revived target", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-resume-external-process-"));
+		try {
+			const asyncRoot = path.join(root, "runs");
+			const resultsDir = path.join(root, "results");
+			writeJson(path.join(asyncRoot, "run-zcode", "status.json"), {
+				runId: "run-zcode",
+				mode: "single",
+				state: "complete",
+				startedAt: 100,
+				endedAt: 200,
+				lastUpdate: 200,
+				cwd: root,
+				steps: [{
+					agent: "zc",
+					status: "complete",
+					runner: { type: "external-cli", command: "zcode", args: [], promptDelivery: "prompt-file", adapter: { id: "zcode", version: 1, executionMode: "one-shot-prompt-file" } },
+					externalProcess: { externalSessionId: "sess_subagent_agent_2048286b-8064-476e-ad00-422a76979b73" },
+				}],
+			});
+
+			const target = resolveAsyncResumeTarget({ id: "run-zcode" }, { asyncDirRoot: asyncRoot, resultsDir }, { requireSessionFile: false });
+			assert.equal(target.kind, "revive");
+			assert.equal(target.externalProcess?.externalSessionId, "sess_subagent_agent_2048286b-8064-476e-ad00-422a76979b73");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
