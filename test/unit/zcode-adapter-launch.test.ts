@@ -209,6 +209,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 	it("writes a temporary worker profile with mapped tools and the context rules", () => {
 		const h = launchHarness();
 		const launch = resolveZCodeLaunch({
+			inheritProjectContext: true,
 			adapter: "zcode-writer",
 			command: h.command,
 			cwd: h.dir,
@@ -225,7 +226,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 		assert.match(path.basename(profilePath), /^pislim-\d+-0-[0-9a-f]+\.md$/);
 		const profile = fs.readFileSync(profilePath, "utf8");
 		assert.match(profile, /^---\n/);
-		assert.match(profile, /injectAgentsMd: true/, "an omitted inheritProjectContext keeps the pi-subagents builtin default (true)");
+		assert.match(profile, /injectAgentsMd: true/, "the worker profile mirrors inheritProjectContext: true");
 		assert.match(profile, /maxTurns: 100/);
 		assert.match(profile, /tools: \[.*"Read".*"Bash".*"Edit".*"Write".*"Glob".*"Grep".*"TodoWrite".*"TodoRead".*"mcp__codegraph__codegraph_explore".*"RespondToCoordinator".*\]/);
 		assert.ok(profile.includes("<subagent_context_rules>"), "the context rules travel with the prompt");
@@ -258,7 +259,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 
 	it("honors the read-only adapter: no writer tools anywhere", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf8");
 		assert.match(profile, /tools: \["Read", "Glob", "Grep", "TodoWrite", "TodoRead", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
 		assert.ok(!/\b"(Bash|Edit|Write)"/.test(profile.slice(0, profile.indexOf("---", 4))));
@@ -269,7 +270,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 	it("narrows the worker tools with excludeTools (tighten-only)", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.3-Flash:low", env: { ZCODE_PROVIDER_ID: "account:env" }, agent: { excludeTools: ["Edit"] } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf8");
 		assert.match(profile, /tools: \[/);
 		assert.ok(!/tools: \[[^\]]*"Edit"/.test(profile), "Edit must be excluded from the worker profile");
@@ -285,7 +286,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 		fs.writeFileSync(fresh, "---\nname: pislim-998-8-cafebabe\n---\nnew");
 		const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600 * 1000);
 		fs.utimesSync(stale, eightDaysAgo, eightDaysAgo);
-		resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
 		assert.equal(fs.existsSync(stale), false, "week-old worker profiles are swept");
 		assert.equal(fs.existsSync(fresh), true, "current profiles stay");
 	});
@@ -293,7 +294,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 	it("writes the temporary provider config only when a model selection exists", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 3, override, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 3, override, userAgentsDir: h.userAgentsDir });
 		assert.equal(launch.temporaryDirectories.length, 1);
 		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
 		assert.equal(configFile, path.join(launch.temporaryDirectories[0]!, "provider-config.json"));
@@ -302,7 +303,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 		assert.deepEqual(config.config.defaultModelSelection, { providerId: "account:env", modelId: "GLM-5.4", options: { reasoningLevel: "high" } });
 		assert.ok(fs.statSync(launch.temporaryDirectories[0]!).mode & 0o700, "the temp config directory is private");
 
-		const without = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 4, userAgentsDir: h.userAgentsDir });
+		const without = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 4, userAgentsDir: h.userAgentsDir });
 		assert.equal(without.temporaryDirectories.length, 0);
 		assert.equal(without.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, undefined);
 	});
@@ -311,7 +312,7 @@ describe("resolveZCodeLaunch (driver)", () => {
 describe("resolveZCodeLaunch (direct and resume)", () => {
 	it("delivers the prompt inline with the context rules and no worker profile", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
 		assert.equal(launch.temporaryFiles.length, 0);
 		assert.equal(launch.promptFilePath, undefined);
 		assert.equal(launch.prompt, "Task body\n\n<subagent_context_rules>\nEvery step of this run pays for its whole conversation again, so keep what enters it small.\n- Read returns at most about 64 KB (roughly 1,000-1,600 lines) and silently drops the rest. Check the size first (`wc -c`, `wc -l`). Files over 30 KB: locate what you need with `grep -n`, then read only those line ranges (`offset` / `limit`, 400 lines at a time).\n- Read each file once and reuse what is already in this conversation; do not read again to confirm.\n- Bound command output: `| head -n 80`, `| tail -n 80`, `wc -l`; `git log --oneline -n 20`, `git diff --stat`, `rg -n <pattern> <dir> | head -n 60`. Never `cat` a whole file.\n- Search before reading (`rg -n` / `grep -rn` with a directory); in a repo with a `.codegraph/` directory use `codegraph explore \"...\"` first.\n- Long reports, logs and generated material go to files on disk; excerpts pasted into the conversation stay under 60 lines.\n</subagent_context_rules>\n");
@@ -324,7 +325,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 	it("moves prompts over 100 KiB into an --attach file instead of argv", () => {
 		const h = launchHarness();
 		const bigPrompt = "<Task>\n" + "x".repeat(110_000);
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: bigPrompt, asyncDir: h.dir, stepIndex: 1, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: bigPrompt, asyncDir: h.dir, stepIndex: 1, strategy: "direct", userAgentsDir: h.userAgentsDir });
 		assert.ok(launch.promptFilePath, "the runner writes this file itself");
 		assert.ok(launch.prompt.includes("xxxxx"), "the runner writes the full prompt into the attach file");
 		assert.ok(!launch.args.join(" ").includes("xxxxx"), "the giant prompt never enters argv");
@@ -335,7 +336,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 	it("resume runs direct, passes --resume, and creates no driver artifacts", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Follow-up", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Follow-up", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, userAgentsDir: h.userAgentsDir });
 		const argsText = launch.args.join(" ");
 		assert.ok(argsText.includes(`--resume ${CHILD_SESSION}`));
 		assert.equal(launch.temporaryFiles.length, 0, "D1=B: resume does not create a driver profile");
@@ -346,7 +347,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 
 	it("narrows a direct launch by denying the known tools the whitelist omits (P1-1)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["read", "grep"] });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["read", "grep"] });
 		assert.equal(launch.temporaryFiles.length, 0, "direct mode writes no worker profile even with a whitelist");
 		const disallowed = launch.args[launch.args.indexOf("--disallowed-tools") + 1]!.split(" ");
 		for (const tool of ZCODE_KNOWN_DIRECT_TOOLS) {
@@ -360,7 +361,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 
 	it("leaves the direct argv byte-identical when no tools whitelist is given (P1-1)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Task body", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
 		assert.deepEqual(launch.args, [
 			"--cwd", h.dir,
 			"--mode", "yolo",
@@ -374,7 +375,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 	it("fails a direct launch whose whitelist maps to no ZCode tool (P1-1)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
 			/maps to no ZCode tools/,
 			"direct mode runs the same mapping checks as driver before the CLI starts",
 		);
@@ -383,7 +384,7 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 	it("refuses a lowercase agent entry in a direct launch's whitelist (P1-1)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
 			/cannot include 'Agent'/,
 		);
 	});
@@ -392,14 +393,14 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 describe("budgets and binary selection", () => {
 	it("rejects a toolBudget as unsupported instead of ignoring it", () => {
 		const h = launchHarness();
-		assert.throws(() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, toolBudget: { requests: 5 } }), /unsupported/);
+		assert.throws(() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, toolBudget: { requests: 5 } }), /unsupported/);
 		assert.match(toolBudgetUnsupportedError({ requests: 5 }), /unsupported/);
 	});
 
 	it("prefers ZCODE_CLI_BIN over the bare command name", () => {
 		const h = launchHarness();
 		const bin = writeFakeZcode(tempDir("zcbin-"));
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: "zcode", cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, env: { ZCODE_CLI_BIN: bin } });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: "zcode", cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, env: { ZCODE_CLI_BIN: bin } });
 		assert.equal(launch.command, bin);
 	});
 });
@@ -407,7 +408,7 @@ describe("budgets and binary selection", () => {
 describe("preflight spec", () => {
 	it("validates a semver version and the fixed help tokens, never --output-format help text", async () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
 		assert.match(launch.preflight.versionArgs.join(" "), /--version$/);
 		assert.match(launch.preflight.helpArgs.join(" "), /--help$/);
 		const validate = launch.preflight.validate!;
@@ -419,8 +420,8 @@ describe("preflight spec", () => {
 
 	it("requires --agent-always-background only for driver launches (P2-1)", () => {
 		const h = launchHarness();
-		const driver = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
-		const direct = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
+		const driver = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const direct = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, strategy: "direct", userAgentsDir: h.userAgentsDir });
 		const mk = (help: string) => ({ binaryPath: h.command, binaryMtimeMs: 0, version: "4.2.0", help, cacheHit: false });
 		const fullHelp = "zcode usage --prompt --cwd --mode --disallowed-tools --agent-always-background --attach --resume --no-color";
 		const noAlwaysBackground = fullHelp.replace("--agent-always-background ", "");
@@ -518,8 +519,8 @@ describe("createZCodeJsonlParser hooks", () => {
 describe("launch surface review fixes", () => {
 	it("keeps --disallowed-tools on the --attach path for a huge prompt (P1-1)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
-		const direct = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, strategy: "direct" });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const direct = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x".repeat(120_000), asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, strategy: "direct" });
 		assert.ok(direct.args.includes("--attach"), "a 120 KiB direct prompt travels as an attach file");
 		const disallowed = direct.args[direct.args.indexOf("--disallowed-tools") + 1] ?? "";
 		assert.ok(disallowed.includes("Bash"), `the read-only adapter must still disallow Bash on the attach path, got ${JSON.stringify(disallowed)}`);
@@ -528,7 +529,7 @@ describe("launch surface review fixes", () => {
 
 	it("clears a stale provider-config.json from a previous crashed run (P2-4)", () => {
 		const h = launchHarness();
-		const common = { adapter: "zcode" as const, command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, override: { selection: { providerId: "account:env", modelId: "GLM-5.4", reasoningLevel: "low" as const }, model: "GLM-5.4" } };
+		const common = { inheritProjectContext: false, adapter: "zcode" as const, command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, override: { selection: { providerId: "account:env", modelId: "GLM-5.4", reasoningLevel: "low" as const }, model: "GLM-5.4" } };
 		const first = resolveZCodeLaunch(common);
 		assert.equal(first.temporaryDirectories.length, 1);
 		// Same asyncDir + stepIndex: the fixed scratch directory already holds a config.
@@ -538,7 +539,7 @@ describe("launch surface review fixes", () => {
 
 	it("maps the agent tools whitelist into the worker profile, dropping Pi-only names (P1-3)", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "ls", "contact_supervisor", "mcp:codegraph/codegraph_explore"] });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
 		assert.match(profile, /tools: \["Read", "Bash", "mcp__codegraph__codegraph_explore", "RespondToCoordinator"\]/);
 		assert.doesNotMatch(profile, /"Glob"|"Grep"|"TodoWrite"|contact_supervisor/, "the whitelist never widens to the default set and Pi-only names are dropped");
@@ -546,7 +547,7 @@ describe("launch surface review fixes", () => {
 
 	it("sweeps write tools out of a read-only whitelist before they reach the worker profile", () => {
 		const h = launchHarness();
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "write", "edit"] });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["read", "write", "edit"] });
 		const profile = fs.readFileSync(launch.temporaryFiles[0]!, "utf-8");
 		assert.match(profile, /tools: \["Read", "RespondToCoordinator"\]/, "Read survives the sweep, so the whitelist still maps and the launch does not throw");
 		assert.ok(!/"(Write|Edit|Bash)"/.test(profile), "the read-only adapter never carries write tools, whitelist or not");
@@ -555,7 +556,7 @@ describe("launch surface review fixes", () => {
 	it("fails a read-only launch whose whitelist holds nothing but write tools", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["write"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["write"] }),
 			/maps to no ZCode tools/,
 			"after the read-only sweep an all-write whitelist is empty, so it fails closed",
 		);
@@ -564,7 +565,7 @@ describe("launch surface review fixes", () => {
 	it("fails the launch when the whitelist maps to no ZCode tool (P1-3)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["contact_supervisor"] }),
 			/maps to no ZCode tools/,
 			"an all-unmapped whitelist must fail instead of falling back to the full set or handing ZCode an empty list",
 		);
@@ -577,12 +578,12 @@ describe("launch surface review fixes", () => {
 	it("refuses an Agent entry in the tools whitelist (P2-1)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Agent"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Agent"] }),
 			/cannot include 'Agent'/,
 			"the launcher needs the Agent tool, so the whitelist must not carry it either",
 		);
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["agent"] }),
 			/cannot include 'Agent'/,
 			"the Agent refusal is case-insensitive (P1-3)",
 		);
@@ -591,7 +592,7 @@ describe("launch surface review fixes", () => {
 	it("drops wildcarded passthrough tool names instead of carrying the star (P2-1)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Bash*"] }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "t", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, tools: ["Bash*"] }),
 			/maps to no ZCode tools/,
 			"a wildcarded name maps to nothing, so the whitelist fails closed like any other all-unmapped list",
 		);
@@ -602,7 +603,7 @@ describe("contextWindow launch option", () => {
 	it("writes the context-window provider rule into the temporary provider config", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, contextWindow: 100_000, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, contextWindow: 100_000, userAgentsDir: h.userAgentsDir });
 		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
 		const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { config?: { modelConfigRules?: { providerModelRules?: Array<{ providerId?: string; modelId?: string; config?: { properties?: Record<string, unknown> } }> } } };
 		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, [
@@ -613,7 +614,7 @@ describe("contextWindow launch option", () => {
 	it("fails the launch when contextWindow is given without a pinned model (P1-2)", () => {
 		const h = launchHarness();
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, contextWindow: 100_000 }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir, contextWindow: 100_000 }),
 			/contextWindow needs a pinned ZCode model/,
 			"the overlay has nowhere to ride without a selection, so the launch fails instead of silently dropping it",
 		);
@@ -623,7 +624,7 @@ describe("contextWindow launch option", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
 		assert.throws(
-			() => resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, contextWindow: 100_000, userAgentsDir: h.userAgentsDir }),
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, contextWindow: 100_000, userAgentsDir: h.userAgentsDir }),
 			/resumed session keeps the model saved inside it/,
 		);
 	});
@@ -631,7 +632,7 @@ describe("contextWindow launch option", () => {
 	it("leaves the provider model rules empty when contextWindow is not given", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
 		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
 		const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { config?: { modelConfigRules?: { providerModelRules?: unknown[] } } };
 		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, []);
@@ -642,7 +643,7 @@ describe("end-to-end launch against the fake zcode (driver)", () => {
 	it("runs the fake CLI, returns the child report, and cleans the temp config", async () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.3-Flash:high", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "<System instructions>\nBe nice.\n\n<Task>\nDo the thing", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "<System instructions>\nBe nice.\n\n<Task>\nDo the thing", asyncDir: h.dir, stepIndex: 0, override, userAgentsDir: h.userAgentsDir });
 		const configDir = launch.temporaryDirectories[0]!;
 		assert.ok(fs.existsSync(path.join(configDir, "provider-config.json")));
 		const profilePath = launch.temporaryFiles[0]!;
@@ -675,7 +676,7 @@ describe("end-to-end launch against the fake zcode (driver)", () => {
 
 	it("fails the launch when the fake CLI help lacks a required token", async () => {
 		const h = launchHarness({ fake: { helpOmit: "--agent-always-background" } });
-		const launch = resolveZCodeLaunch({ adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, userAgentsDir: h.userAgentsDir });
 		const result = await runExternalCli({
 			command: launch.command,
 			args: launch.args,

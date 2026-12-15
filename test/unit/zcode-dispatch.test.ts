@@ -77,6 +77,7 @@ async function runLaunch(dir: string, command: string, options: {
 	const asyncDir = path.join(dir, "async");
 	fs.mkdirSync(asyncDir, { recursive: true });
 	const launch = resolveZCodeLaunch({
+		inheritProjectContext: false,
 		adapter: "zcode",
 		command,
 		cwd: dir,
@@ -122,6 +123,7 @@ describe("runExternalCli ZCode runner hooks", () => {
 		const asyncDir = path.join(dir, "async");
 		fs.mkdirSync(asyncDir, { recursive: true });
 		const launch = resolveZCodeLaunch({
+			inheritProjectContext: false,
 			adapter: "zcode",
 			command,
 			cwd: dir,
@@ -197,6 +199,7 @@ describe("runExternalCli ZCode runner hooks", () => {
 			process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: {} }) + "\\n");
 		`);
 		const launch = resolveZCodeLaunch({
+			inheritProjectContext: false,
 			adapter: "zcode",
 			command,
 			cwd: dir,
