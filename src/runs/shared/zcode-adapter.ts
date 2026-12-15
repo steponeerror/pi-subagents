@@ -303,6 +303,19 @@ export function resolveZCodeOverride(input: {
 }
 
 /**
+ * The ZCode modelId an agent's pinned Pi model names (`provider/model[:level]` → `modelId`),
+ * or undefined when the agent pins no model. A resumed session keeps the model saved
+ * inside it, so a follow-up whose agent now pins a different model cannot carry the
+ * agent's context-window overlay onto that session.
+ */
+export function zcodePinnedModelId(model: string | undefined): string | undefined {
+	const pinned = model?.trim();
+	if (!pinned) return undefined;
+	const base = splitKnownThinkingSuffix(pinned).baseModel || pinned;
+	return base.includes("/") ? base.slice(base.indexOf("/") + 1) : base;
+}
+
+/**
  * A ZCode launch pins a model the Pi registry does not know, so an enforced
  * model scope can only be honored by checking the id the CLI will actually
  * run. Same contract as the Claude Code adapter: enforced scopes fail closed.
@@ -565,12 +578,17 @@ export function resolveZCodeLaunch(input: {
 
 	const selection = input.override?.selection;
 	// P1-2: the context-window overlay needs the selection's providerId/modelId
-	// to ride on, and a resumed session keeps the model saved inside it, so an
-	// override would not apply anyway. Fail instead of silently dropping it.
-	if (input.contextWindow !== undefined && (selection === undefined || resumeSessionId !== undefined)) {
-		throw new Error("runner.contextWindow needs a pinned ZCode model; name it on the launch or in the agent frontmatter (a resumed session keeps the model saved inside it, so the override does not apply)");
+	// to ride on. Fail instead of silently dropping it when nothing is pinned.
+	if (input.contextWindow !== undefined && selection === undefined) {
+		throw new Error("runner.contextWindow needs a pinned ZCode model; name it on the launch or in the agent frontmatter");
 	}
-	if (selection && resumeSessionId === undefined) {
+	// The same per-run provider config is written for a resumed session: ZCode derives
+	// its auto-compaction threshold from the RUNTIME model's properties (the overlay
+	// rule applies to any session on that model), not from anything saved in the
+	// session. Real log evidence (2026-12-15, resumed worker session + contextWindow
+	// 26000): `compact.auto.started {"contextWindow":26000,"effectiveContextWindow":5000,
+	// "threshold":0}`. The earlier refusal rested on an untested assumption.
+	if (selection) {
 		// The provider config mirrors ~/.zcode/profiles/*.json so the CLI cannot
 		// tell a per-run pin from an operator profile.
 		fs.mkdirSync(tempDirPath, { recursive: true, mode: 0o700 });

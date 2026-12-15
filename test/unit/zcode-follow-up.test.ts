@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 /** A local stand-in for the fixture's makeAgent: no pi-package imports. */
-function zcAgent(runner: Record<string, unknown>): AgentConfig {
+function zcAgent(runner: Record<string, unknown>, extra: { model?: string } = {}): AgentConfig {
 	return {
 		name: "zc",
 		description: "zc agent",
@@ -36,6 +36,7 @@ function zcAgent(runner: Record<string, unknown>): AgentConfig {
 		inheritGlobalContext: false,
 		inheritProjectContext: false,
 		inheritSkills: false,
+		...extra,
 		runner,
 	} as AgentConfig;
 }
@@ -116,15 +117,13 @@ describe("zcode follow-up target validation", () => {
 		assert.match(error ?? "", /Start a new run/);
 	});
 
-	it("rejects a follow-up whose agent definition pins runner.contextWindow", () => {
+	it("accepts a follow-up whose agent definition pins runner.contextWindow", () => {
 		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zcode-follow-up-"));
 		const target = resolveTarget();
-		// The recorded runner is normalized (no contextWindow survives into status.json), so the
-		// pin is read from the agent definition the follow-up would launch with.
-		const error = zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode", contextWindow: 100000 }) });
-		assert.match(error ?? "", new RegExp(RUN_ID));
-		assert.match(error ?? "", /agent 'zc' pins runner\.contextWindow/);
-		assert.match(error ?? "", /Start a new run/);
+		// The overlay rides on the runtime model, so a resumed session honors it too
+		// (real log evidence 2026-12-15: resumed session + contextWindow 26000 →
+		// compact.auto.started contextWindow 26000). It must not be refused.
+		assert.equal(zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode", contextWindow: 100000 }) }), undefined);
 	});
 
 	it("ignores a contextWindow that only a hand-patched status record carries", () => {
@@ -132,6 +131,23 @@ describe("zcode follow-up target validation", () => {
 		const target = resolveTarget();
 		patchRunner(target, { contextWindow: 100000 });
 		assert.equal(zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode" }) }), undefined);
+	});
+
+	it("rejects a follow-up whose agent now pins a different model than the session saved", () => {
+		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zcode-follow-up-"));
+		const target = resolveTarget();
+		target.model = "GLM-5.3-Flash";
+		const error = zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode", contextWindow: 100000 }, { model: "account:bigmodel-individual-coding-plan/GLM-5.4:low" }) });
+		assert.match(error ?? "", new RegExp(RUN_ID));
+		assert.match(error ?? "", /now pins model 'GLM-5\.4' but the session saved 'GLM-5\.3-Flash'/);
+		assert.match(error ?? "", /Start a new run/);
+	});
+
+	it("accepts a follow-up whose agent still pins the session's model (provider prefix and thinking suffix ignored)", () => {
+		root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zcode-follow-up-"));
+		const target = resolveTarget();
+		target.model = "GLM-5.3-Flash";
+		assert.equal(zcodeFollowUpTargetError({ target, baseAgentConfig: zcAgent({ type: "external-cli", adapter: "zcode", command: "zcode", contextWindow: 100000 }, { model: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash:low" }) }), undefined);
 	});
 
 	it("rejects a run with no recorded external session id", () => {

@@ -340,7 +340,11 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 		const argsText = launch.args.join(" ");
 		assert.ok(argsText.includes(`--resume ${CHILD_SESSION}`));
 		assert.equal(launch.temporaryFiles.length, 0, "D1=B: resume does not create a driver profile");
-		assert.equal(launch.temporaryDirectories.length, 0, "resume keeps the session's own model choice");
+		// A resume writes the same per-run provider config as a first launch (model pin +
+		// context-window overlay) into ONE temporary directory; ZCode derives the resumed
+		// session's compaction window from that runtime model. No model flag is sent.
+		assert.equal(launch.temporaryDirectories.length, 1, "resume writes one per-run provider config directory");
+		assert.ok(!argsText.includes("--model"), "the resumed session keeps its saved model: no --model flag");
 		assert.match(launch.prompt, /Follow-up/);
 		assert.ok(!argsText.includes("--agent-always-background"));
 		// D2 premises: a resumed launch narrows tools by the direct denylist, so the
@@ -647,13 +651,20 @@ describe("contextWindow launch option", () => {
 		);
 	});
 
-	it("fails the launch when contextWindow is given for a resumed session (P1-2)", () => {
+	it("writes the context-window provider rule for a resumed session too", () => {
 		const h = launchHarness();
 		const override = resolveZCodeOverride({ model: "GLM-5.4:low", env: { ZCODE_PROVIDER_ID: "account:env" } })!;
-		assert.throws(
-			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, contextWindow: 100_000, userAgentsDir: h.userAgentsDir }),
-			/resumed session keeps the model saved inside it/,
-		);
+		// A resumed session keeps its saved model, but ZCode derives the compaction
+		// threshold from the RUNTIME model's properties, so the overlay applies. Real log
+		// evidence (2026-12-15): resumed session + contextWindow 26000 →
+		// compact.auto.started {"contextWindow":26000,"effectiveContextWindow":5000}.
+		const launch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "x", asyncDir: h.dir, stepIndex: 0, override, resumeSessionId: CHILD_SESSION, contextWindow: 100_000, userAgentsDir: h.userAgentsDir });
+		const configFile = launch.environment.values?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ?? "";
+		const config = JSON.parse(fs.readFileSync(configFile, "utf8")) as { config?: { modelConfigRules?: { providerModelRules?: Array<{ providerId?: string; modelId?: string; config?: { properties?: Record<string, unknown> } }> } } };
+		assert.deepEqual(config.config?.modelConfigRules?.providerModelRules, [
+			{ providerId: "account:env", modelId: "GLM-5.4", config: { properties: { contextWindow: 100_000 } } },
+		]);
+		assert.ok(launch.args.join(" ").includes(`--resume ${CHILD_SESSION}`), "the launch is still a resume");
 	});
 
 	it("leaves the provider model rules empty when contextWindow is not given", () => {

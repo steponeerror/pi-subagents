@@ -121,7 +121,7 @@ import { inspectSubagentStatus } from "../background/run-status.ts";
 import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
-import { isZCodeAdapterId, zcodeFollowUpRequestDigest, zcodeFollowUpRunId } from "../shared/zcode-adapter.ts";
+import { isZCodeAdapterId, zcodeFollowUpRequestDigest, zcodeFollowUpRunId, zcodePinnedModelId } from "../shared/zcode-adapter.ts";
 import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement } from "../shared/herdr-machine.ts";
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
@@ -2035,7 +2035,7 @@ function zcodeFollowUpStarted(input: { sourceRunId: string; runId: string; async
  * resuming a session the current agent definition or machine can no longer
  * continue. Returns undefined when the target may resume.
  */
-export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget, "runId" | "state" | "runner" | "externalProcess">; baseAgentConfig: AgentConfig }): string | undefined {
+export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget, "runId" | "state" | "runner" | "externalProcess" | "model">; baseAgentConfig: AgentConfig }): string | undefined {
 	const target = input.target;
 	if (target.runner?.type !== "external-cli") return "External runners do not persist Pi sessions and cannot be resumed.";
 	const runner = normalizeExternalCliRunnerStatus(target.runner);
@@ -2043,9 +2043,12 @@ export function zcodeFollowUpTargetError(input: { target: Pick<AsyncResumeTarget
 	if (!isZCodeAdapterId(runner.adapter.id)) return `External adapter '${runner.adapter.id}' cannot resume: ${runner.nonResumableReason ?? "the adapter declares no resume support"}`;
 	if (target.state === "running" || target.state === "queued") return `ZCode run '${target.runId}' is still running. Wait for it to finish, then use subagent_resume.`;
 	if (runner.machine) return `ZCode run '${target.runId}' ran on another machine, and a resumed ZCode session must launch where its session lives. Start a new run instead.`;
-	// The recorded runner is the normalized status, which drops contextWindow; the pin
-	// that matters is the one the follow-up launch would carry: the current agent definition's.
-	if (input.baseAgentConfig.runner?.type === "external-cli" && input.baseAgentConfig.runner.contextWindow !== undefined) return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' pins runner.contextWindow, which a resumed session cannot honor: the session keeps the model saved inside it. Start a new run instead.`;
+	// A resumed session keeps the model saved inside it. The agent's runner.contextWindow
+	// IS honored on a resume (the overlay rides on the runtime model, see zcode-adapter.ts),
+	// but only when the agent still pins the session's model; a different pin would leave
+	// the session's compaction window untouched and silently drop the overlay.
+	const agentModelId = zcodePinnedModelId(input.baseAgentConfig.model);
+	if (target.model && agentModelId && target.model !== agentModelId) return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' now pins model '${agentModelId}' but the session saved '${target.model}', and a resumed session keeps its saved model. Start a new run instead, or restore the agent's model.`;
 	if (!target.externalProcess?.externalSessionId) return `ZCode run '${target.runId}' recorded no external session id, so there is no ZCode session to resume. Start a new run instead.`;
 	const base = input.baseAgentConfig.runner;
 	if (base?.type !== "external-cli") return `ZCode run '${target.runId}' cannot resume: agent '${input.baseAgentConfig.name}' no longer declares an external-cli runner. Start a new run instead.`;
