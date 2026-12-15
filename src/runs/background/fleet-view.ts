@@ -479,6 +479,15 @@ function stepStateLine(mode: SubagentRunMode, index: number | undefined, step: A
 	return parts.join(" | ");
 }
 
+/**
+ * The external session id is parsed from the launcher's stream output and lands in a
+ * single Artifacts line, so only a bare identifier is listed; anything else (line breaks
+ * included) is dropped rather than sanitized into a misleading handle.
+ */
+function bareExternalSessionId(value: string | undefined): string | undefined {
+	return value !== undefined && /^[A-Za-z0-9_-]+$/.test(value) ? value : undefined;
+}
+
 function appendKnownArtifacts(lines: string[], input: { outputPaths: string[]; sessionFile?: string; externalSessionId?: string; eventsPath?: string; logPath?: string; resultPath?: string }): void {
 	const artifacts: string[] = [];
 	for (const outputPath of input.outputPaths) artifacts.push(`Output: ${outputPath}`);
@@ -582,7 +591,7 @@ export function formatAsyncRunTranscript(status: AsyncStatus, asyncDir: string, 
 		stepStateLine(status.mode, selected.index, selected.step),
 		selected.hint,
 	].filter((line): line is string => Boolean(line));
-	appendKnownArtifacts(lines, { outputPaths: outputPaths.filter((outputPath) => fs.existsSync(outputPath)), sessionFile, externalSessionId: selected.step?.externalProcess?.externalSessionId, eventsPath: fs.existsSync(eventsPath) ? eventsPath : undefined, logPath: fs.existsSync(logPath) ? logPath : undefined });
+	appendKnownArtifacts(lines, { outputPaths: outputPaths.filter((outputPath) => fs.existsSync(outputPath)), sessionFile, externalSessionId: bareExternalSessionId(selected.step?.externalProcess?.externalSessionId), eventsPath: fs.existsSync(eventsPath) ? eventsPath : undefined, logPath: fs.existsSync(logPath) ? logPath : undefined });
 
 	const warnings: string[] = [];
 	let transcriptLines: string[] = [];
@@ -604,19 +613,20 @@ export function formatAsyncRunTranscript(status: AsyncStatus, asyncDir: string, 
 	if (runningExternalRecentOutput) {
 		transcriptLines = runningExternalRecentOutput;
 		transcriptSource = "Recent output from status.json";
-	}
-	const sources = runningExternal
-		? [...externalLogPaths, ...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" }))]
-		: [...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" })), ...externalLogPaths];
-	for (const source of runningExternalRecentOutput ? [] : sources) {
-		const outputPath = source.path;
-		const tail = readContainedTextTail(outputPath, lineLimit, [asyncDir], "output");
-		if (tail.error) warnings.push(`Output read failed for ${tail.path}: ${tail.error}`);
-		if (!tail.lines.some((line) => line.trim().length > 0)) continue;
-		transcriptLines = tail.lines;
-		transcriptSource = `${source.label} from ${tail.path}`;
-		truncated = tail.truncated;
-		break;
+	} else {
+		const sources = runningExternal
+			? [...externalLogPaths, ...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" }))]
+			: [...outputPaths.map((outputPath) => ({ path: outputPath, label: "Transcript tail" })), ...externalLogPaths];
+		for (const source of sources) {
+			const outputPath = source.path;
+			const tail = readContainedTextTail(outputPath, lineLimit, [asyncDir], "output");
+			if (tail.error) warnings.push(`Output read failed for ${tail.path}: ${tail.error}`);
+			if (!tail.lines.some((line) => line.trim().length > 0)) continue;
+			transcriptLines = tail.lines;
+			transcriptSource = `${source.label} from ${tail.path}`;
+			truncated = tail.truncated;
+			break;
+		}
 	}
 	if (transcriptLines.length === 0 && selected.step?.recentOutput?.length) {
 		transcriptLines = selected.step.recentOutput.slice(-lineLimit);

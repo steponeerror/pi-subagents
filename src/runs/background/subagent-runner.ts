@@ -1040,10 +1040,14 @@ export async function runSingleStepInner(
 		const preparedExternal = prepareHerdrMachineExternalCliRun(externalInput, step.machine ? { machine: step.machine, ...(step.machineEnv ? { env: step.machineEnv } : {}) } : undefined, { localCwd: ctx.cwd });
 		// Report the same attempt-start model status a native session step reports, so
 		// external steps carry the configured model and thinking level from launch; the
-		// ZCode parser can refine both mid-run via its model-selection events.
+		// ZCode parser can refine both mid-run via its model-selection events. A ZCode
+		// launch reports the selection it actually starts with: Pi's thinking levels are
+		// collapsed onto ZCode's low/high/max at launch, so the panel must not show a
+		// level the worker cannot run (slice-8/9 review P2-1).
+		const zcodeSelection = zcodeLaunch ? step.zcodeOverride?.selection : undefined;
 		ctx.onAttemptStart?.(omitUndefinedProperties({
-			model: step.model,
-			thinking: resolveEffectiveThinking(step.model, step.thinking),
+			model: step.model ?? zcodeSelection?.modelId,
+			thinking: zcodeSelection?.reasoningLevel ?? resolveEffectiveThinking(step.model, step.thinking),
 			contextLimit: findModelInfo(step.model, step.modelVerificationRegistry)?.contextWindow,
 		}));
 		const ran = await runExternalCli(preparedExternal.input);
@@ -2922,6 +2926,10 @@ export async function runSubagent(
 		if (!controlConfig.enabled || activeLongRunningSteps.has(flatIndex)) return false;
 		const step = statusPayload.steps[flatIndex];
 		if (!step || step.status !== "running" || step.activityState === "needs_attention") return false;
+		// The process has settled but the step status lags until the result is recorded:
+		// updateExternalProcess just cleared the mark, and re-adding it here would leave it
+		// on a finished step with nobody left to clear it (slice-8/9 review P2-2).
+		if (step.externalProcess?.endedAt !== undefined) return false;
 		const reason = nextLongRunningTrigger(controlConfig, {
 			startedAt: step.startedAt ?? overallStartTime,
 			now,

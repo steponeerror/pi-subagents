@@ -40,6 +40,16 @@ function makeAgent(name: string, overrides: Partial<AgentConfig> = {}): AgentCon
 	};
 }
 
+/** Polls status.json until step 0 reaches `state`; the fake CLI launch (preflight) takes a moment. */
+async function waitForStepState(id: string, state: string, timeoutMs: number): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string }> } | null;
+		if (status?.steps?.[0]?.status === state) return;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+}
+
 const tempDirs: string[] = [];
 function tempDir(prefix = "zcode-dispatch-"): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -657,6 +667,45 @@ describe("ZCode single-launch dispatch", () => {
 		assert.match(step?.model ?? "", /GLM-5\.3-Flash/, "settled step keeps the usage-observed model");
 	});
 
+	it("reports the ZCode reasoning level at launch, before the parser observes one", asyncOnly, async () => {
+		const dir = tempDir("zc-e2e-launch-thinking-");
+		// No model or thinking events: whatever status.json says during the run came from launch alone.
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			setTimeout(() => {
+				process.stdout.write(JSON.stringify({ type: "result", response: "done", usage: {} }) + "\\n");
+				process.exit(0);
+			}, 3000);
+		`);
+		const id = `zc-dispatch-launch-thinking-${Date.now().toString(36)}`;
+		const launched = executeAsyncSingle(id, {
+			agent: "zc",
+			task: "Review the handoff",
+			agentConfig: makeAgent("zc", { model: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash", thinking: "medium", runner: { type: "external-cli", adapter: "zcode", command } } as never),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir("zc-e2e-launch-thinking-cwd-"), currentSessionId: "session-1" },
+			artifactsDir: path.join(dir, "artifacts"),
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
+			shareEnabled: false,
+		});
+		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+
+		let duringRun: string | undefined;
+		await waitForStepState(id, "running", 15_000);
+		const deadline = Date.now() + 2000;
+		while (Date.now() < deadline) {
+			const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; thinking?: string }> } | null;
+			if (status?.steps?.[0]?.thinking !== undefined) {
+				duringRun = status.steps[0].thinking;
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		await waitForAsyncResultFile(id, 15_000);
+		assert.equal(duringRun, "low", `ZCode collapses medium onto low at launch; the panel must not show a level the worker cannot run, got: ${JSON.stringify(duringRun)}`);
+		const settled = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; thinking?: string }> };
+		assert.equal(settled.steps?.[0]?.status, "complete");
+		assert.equal(settled.steps?.[0]?.thinking, "low", "settlement keeps the launch-reported level when no parser event refines it");
+	});
+
 	it("clears the long-running activity state when the external process settles", async () => {
 		const dir = tempDir("zc-e2e-activity-");
 		const fixturePath = fileURLToPath(new URL("../../test/fixtures/zcode/driver-smoke.jsonl", import.meta.url));
@@ -666,7 +715,7 @@ describe("ZCode single-launch dispatch", () => {
 				if (line.trim()) process.stdout.write(line + "\\n");
 			}
 			// Stay alive past the 1s activity timer so the long-running notice fires mid-run.
-			setTimeout(() => process.exit(0), 2200);
+			setTimeout(() => process.exit(0), 3000);
 		`);
 		const id = `zc-dispatch-activity-${Date.now().toString(36)}`;
 		const launched = executeAsyncSingle(id, {
@@ -680,6 +729,19 @@ describe("ZCode single-launch dispatch", () => {
 			shareEnabled: false,
 		});
 		assert.equal(launched.isError, undefined, launched.content[0]?.text ?? "launch failed");
+		// Prove the mark actually appears mid-run, otherwise "cleared after" below proves nothing.
+		let markedMidRun = false;
+		await waitForStepState(id, "running", 15_000);
+		const markDeadline = Date.now() + 2500;
+		while (Date.now() < markDeadline) {
+			const midRun = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; activityState?: string }> } | null;
+			if (midRun?.steps?.[0]?.activityState === "active_long_running") {
+				markedMidRun = true;
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		assert.ok(markedMidRun, "the long-running mark must appear while the fake CLI is still running");
 		await waitForAsyncResultFile(id, 20_000);
 
 		const status = readStatus(path.join(ASYNC_DIR, id)) as { steps?: Array<{ status?: string; error?: string; activityState?: string }>; activityState?: string };
