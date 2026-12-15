@@ -177,11 +177,17 @@ function truncateToolResultText(text: string): string {
 
 export function createZCodeEventTranslator(input: {
 	strategy: ZCodeExecutionStrategy;
+	/** Resumed-run marker: the one session this run follows is the work session even when it carries the child prefix. */
+	resumeSessionId?: string;
 	callbacks?: ZCodeTranslatorCallbacks;
 	now?: () => number;
 	usageBudget?: ZCodeUsageBudget;
 }): ZCodeEventTranslator {
 	const strategy = input.strategy;
+	if (input.resumeSessionId !== undefined && input.resumeSessionId.trim() !== "" && strategy === "driver") {
+		throw new Error("ZCode resume runs follow one session directly and must use the direct strategy, not the driver launcher.");
+	}
+	const resumeSessionId = input.resumeSessionId?.trim() || undefined;
 	const callbacks = input.callbacks ?? {};
 	const now = input.now ?? Date.now;
 	const hardUsageTokens = Math.max(0, input.usageBudget?.tokens?.hard ?? ZCODE_DEFAULT_USAGE_HARD_TOKENS);
@@ -215,7 +221,7 @@ export function createZCodeEventTranslator(input: {
 	const childUsage = emptyBucket();
 	let rootTurns = 0;
 	let childTurns = 0;
-	let rootResultType: string | null = null;
+	let _rootResultType: string | null = null;
 	let childResultType: string | null = null;
 	let childReport: string | undefined;
 	let directReport: string | undefined;
@@ -227,7 +233,10 @@ export function createZCodeEventTranslator(input: {
 	let skippedOversizedLines = 0;
 	let softBudgetNotified = false;
 
-	const isChild = (sessionId: string | null): boolean => sessionId !== null && (sessionId.startsWith(CHILD_SESSION_PREFIX) || childSessionIds.has(sessionId));
+	// On a resumed run the single session being followed IS the work session: its
+	// child prefix marks the previous run's worker, not a foreign child, so events
+	// for it must be translated, not dropped.
+	const isChild = (sessionId: string | null): boolean => resumeSessionId === undefined && sessionId !== null && (sessionId.startsWith(CHILD_SESSION_PREFIX) || childSessionIds.has(sessionId));
 
 	const classify = (sessionId: string | null): "child" | "root" | "unknown" => {
 		if (sessionId === null) return "unknown";
@@ -240,6 +249,7 @@ export function createZCodeEventTranslator(input: {
 	};
 
 	// Driver translates only the child session; direct treats the root as the work session.
+	// On a resumed run that one session is the work session, so it always classifies "root".
 	const isWorkSession = (kind: "child" | "root" | "unknown"): boolean => (strategy === "driver" ? kind === "child" : kind === "root");
 
 	const progress = (phase: string, message?: string): ExternalCliParserProgress => ({ phase, eventCount, ...(message !== undefined ? { message } : {}) });
@@ -516,7 +526,7 @@ export function createZCodeEventTranslator(input: {
 			rootTurns += 1;
 			addUsage(rootUsage, usage);
 			liveWorkerUsage = undefined;
-			if (resultType !== null) rootResultType = resultType;
+			if (resultType !== null) _rootResultType = resultType;
 			if (strategy === "direct") {
 				if (response.length > 0) directReport = response;
 				// Same legacy-stream fallback as the driver branch above.
@@ -644,7 +654,6 @@ export function createZCodeEventTranslator(input: {
 			skippedOversizedLines += 1;
 			const entry = toolInputs.get(toolCallId) ?? inFlightTools.get(toolCallId);
 			const toolName = entry?.name ?? "unknown";
-			const started = inFlightTools.get(toolCallId) ?? { name: toolName, summary: entry?.summary ?? "", startedAt: now() };
 			inFlightTools.delete(toolCallId);
 			lastToolProgressAt.delete(toolCallId);
 			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: true });

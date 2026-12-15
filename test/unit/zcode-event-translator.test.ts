@@ -41,12 +41,13 @@ interface Harness {
 	attempts: Array<{ model?: string; thinking?: string; contextLimit?: number }>;
 }
 
-function createHarness(strategy: ZCodeExecutionStrategy, now: () => number = Date.now, usageBudget?: { tokens?: { soft?: number; hard?: number } }): Harness {
+function createHarness(strategy: ZCodeExecutionStrategy, now: () => number = Date.now, usageBudget?: { tokens?: { soft?: number; hard?: number } }, resumeSessionId?: string): Harness {
 	const events: ChildEvent[] = [];
 	const attempts: Harness["attempts"] = [];
 	const translator = createZCodeEventTranslator({
 		strategy,
 		...(usageBudget !== undefined ? { usageBudget } : {}),
+		...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
 		callbacks: {
 			onChildEvent: (event) => events.push(event),
 			onAttemptStart: (attempt) => attempts.push(attempt),
@@ -465,6 +466,21 @@ describe("ZCode event translator", () => {
 			const ends = h.events.filter((e) => e.type === "tool_execution_end");
 			assert.ok(starts.length > 0);
 			assert.deepEqual(ends.map((e) => e.toolCallId), starts.map((e) => e.toolCallId));
+		});
+	});
+
+	describe("resume mode", () => {
+		it("treats a child-prefixed session as the work session when resuming it", () => {
+			const h = createHarness("direct", Date.now, undefined, CHILD_SESSION);
+			h.feed(turnCompleted(CHILD_SESSION, "Reviewed again: still correct.", USAGE));
+			const terminal = h.translator.finish();
+			assert.equal(terminal?.state, "completed");
+			assert.equal(terminal?.output, "Reviewed again: still correct.");
+			assert.equal((terminal as { externalSessionId?: string }).externalSessionId, CHILD_SESSION);
+		});
+
+		it("refuses a driver-strategy launch that carries resumeSessionId", () => {
+			assert.throws(() => createZCodeEventTranslator({ strategy: "driver", resumeSessionId: CHILD_SESSION }), /resume/i);
 		});
 	});
 

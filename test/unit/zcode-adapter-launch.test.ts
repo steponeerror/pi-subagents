@@ -343,6 +343,33 @@ describe("resolveZCodeLaunch (direct and resume)", () => {
 		assert.equal(launch.temporaryDirectories.length, 0, "resume keeps the session's own model choice");
 		assert.match(launch.prompt, /Follow-up/);
 		assert.ok(!argsText.includes("--agent-always-background"));
+		// D2 premises: a resumed launch narrows tools by the direct denylist, so the
+		// launcher Agent tool stays denied...
+		const disallowed = launch.args[launch.args.indexOf("--disallowed-tools") + 1]!.split(" ");
+		assert.ok(disallowed.includes("Agent"), "the launcher's Agent tool stays denied on resume");
+		// ...and a whitelisted writer agent (zcode-writer, tools: [read, grep]) denies
+		// every other known direct tool, so the resumed tool surface matches the
+		// first run's whitelist...
+		const writerLaunch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode-writer", command: h.command, cwd: h.dir, prompt: "Follow-up", asyncDir: h.dir, stepIndex: 0, resumeSessionId: CHILD_SESSION, userAgentsDir: h.userAgentsDir, tools: ["read", "grep"] });
+		const writerDisallowed = writerLaunch.args[writerLaunch.args.indexOf("--disallowed-tools") + 1]!.split(" ");
+		for (const tool of ZCODE_KNOWN_DIRECT_TOOLS) {
+			const kept = tool === "Read" || tool === "Grep";
+			assert.equal(writerDisallowed.includes(tool), !kept, `resumed zcode-writer: whitelisted ${tool} stays allowed; every other known tool must be denied`);
+		}
+		// ...while the read-only adapter keeps denying its three write tools on resume.
+		const readOnlyLaunch = resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: "Follow-up", asyncDir: h.dir, stepIndex: 0, resumeSessionId: CHILD_SESSION, userAgentsDir: h.userAgentsDir });
+		const readOnlyDisallowed = readOnlyLaunch.args[readOnlyLaunch.args.indexOf("--disallowed-tools") + 1]!.split(" ");
+		assert.ok(ZCODE_READ_ONLY_EXTRA_DISALLOW.every((tool) => readOnlyDisallowed.includes(tool)), "resumed zcode (read-only) must still deny Write, Edit, and Bash");
+	});
+
+	it("fails a resume launch whose prompt exceeds the 100 KiB inline limit", () => {
+		const h = launchHarness();
+		const bigPrompt = "<Task>\n" + "x".repeat(110_000);
+		assert.throws(
+			() => resolveZCodeLaunch({ inheritProjectContext: false, adapter: "zcode", command: h.command, cwd: h.dir, prompt: bigPrompt, asyncDir: h.dir, stepIndex: 0, resumeSessionId: CHILD_SESSION, userAgentsDir: h.userAgentsDir }),
+			/exceeds/,
+			"resume cannot fall back to --attach, so an oversized follow-up must fail before the CLI starts",
+		);
 	});
 
 	it("narrows a direct launch by denying the known tools the whitelist omits (P1-1)", () => {

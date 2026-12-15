@@ -25,7 +25,7 @@ import { checkModelScope, type ResolvedModelScope } from "./model-scope.ts";
 import type { ExternalCliParser, ExternalCliParserProgress, ExternalCliParserTerminal } from "./external-cli-runner.ts";
 import { parseExternalCliJsonlEvent } from "./external-cli-runner.ts";
 import type { ExternalCliPreflightSpec } from "./external-cli-preflight.ts";
-import { describeZCodeToolInput, toolBudgetUnsupportedError, type ZCodeExecutionStrategy, type ZCodeTranslatorCallbacks, type ZCodeUsageBudget, type ZCodeUsageSummary } from "./zcode-event-translator.ts";
+import { toolBudgetUnsupportedError, type ZCodeExecutionStrategy, type ZCodeTranslatorCallbacks, type ZCodeUsageBudget, type ZCodeUsageSummary } from "./zcode-event-translator.ts";
 import { createZCodeEventTranslator } from "./zcode-event-translator.ts";
 
 const MAX_EVENT_TYPE_LENGTH = 128;
@@ -412,11 +412,14 @@ const TOOL_CALL_ID_IN_PREFIX = /"toolCallId":"([^"]+)"/;
 
 export function createZCodeJsonlParser(input?: {
 	strategy?: ZCodeExecutionStrategy;
+	/** Resumed-run marker passed to the translator: the followed session is the work session (see createZCodeEventTranslator). */
+	resumeSessionId?: string;
 	callbacks?: ZCodeTranslatorCallbacks;
 	usageBudget?: ZCodeUsageBudget;
 }): ZCodeJsonlParser {
 	const translator = createZCodeEventTranslator({
 		strategy: input?.strategy ?? "driver",
+		...(input?.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
 		...(input?.callbacks !== undefined ? { callbacks: input.callbacks } : {}),
 		...(input?.usageBudget !== undefined ? { usageBudget: input.usageBudget } : {}),
 	});
@@ -660,6 +663,13 @@ export function resolveZCodeLaunch(input: {
 		args.push("--agent-always-background", "off");
 		args.push("--prompt", runPrompt);
 	} else if (resumeSessionId !== undefined) {
+		// Resume delivers the prompt inline only (--resume with --attach is unverified,
+		// and the design forbids opening an unverified path): an oversized follow-up
+		// (task + re-sent system prompt + rules) must fail here, before the CLI starts.
+		const promptBytes = Buffer.byteLength(promptWithRules, "utf8");
+		if (promptBytes > PROMPT_INLINE_LIMIT_BYTES) {
+			throw new Error(`ZCode resume prompt exceeds the ${PROMPT_INLINE_LIMIT_BYTES}-byte inline limit (${promptBytes} bytes); a resumed run cannot carry an --attach file, so the follow-up plus re-sent system prompt must fit inline.`);
+		}
 		runPrompt = promptWithRules;
 		args.push("--resume", resumeSessionId);
 		args.push("--prompt", runPrompt);
@@ -688,13 +698,14 @@ function finalizeLaunch(
 	temporaryDirectories: string[],
 	temporaryFiles: string[],
 	environmentValues: Record<string, string>,
-	disallow: string[],
+	_disallow: string[],
 ): ReturnType<typeof resolveZCodeLaunch> {
 	const prefix = [...(input.commandPrefixArgs ?? [])];
 	const values = Object.keys(environmentValues).length > 0 ? environmentValues : undefined;
 	const strategy: ZCodeExecutionStrategy = input.resumeSessionId !== undefined ? "direct" : input.strategy ?? "driver";
 	const parser = createZCodeJsonlParser({
 		strategy,
+		...(input.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
 		...(input.callbacks !== undefined ? { callbacks: input.callbacks } : {}),
 		...(input.usageBudget !== undefined ? { usageBudget: input.usageBudget } : {}),
 	});

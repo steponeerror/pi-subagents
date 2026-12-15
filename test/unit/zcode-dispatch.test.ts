@@ -63,6 +63,9 @@ afterEach(() => {
 
 const HELP = "Usage: zcode [options] --prompt --cwd --mode --disallowed-tools --agent-always-background --attach --resume --no-color";
 
+/** Same trimmed fixture id as the translator tests: a worker session from a previous run. */
+const CHILD_SESSION = "sess_subagent_agent_2048286b-8064-476e-ad00-422a76979b73";
+
 /** A fake zcode whose real-launch behavior is a caller-supplied script body. */
 function writeFakeZcode(dir: string, launchBody: string): string {
 	fs.mkdirSync(dir, { recursive: true });
@@ -82,6 +85,7 @@ async function runLaunch(dir: string, command: string, options: {
 	launchBody: string;
 	override?: ZCodeOverride;
 	commandPrefixArgs?: string[];
+	resumeSessionId?: string;
 	onProcess?: (process: import("../../src/shared/types.ts").ExternalProcessStatus) => void;
 } ): Promise<Awaited<ReturnType<typeof runExternalCli>>> {
 	const asyncDir = path.join(dir, "async");
@@ -95,6 +99,7 @@ async function runLaunch(dir: string, command: string, options: {
 		asyncDir,
 		stepIndex: 0,
 		...(options.override ? { override: options.override } : {}),
+		...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		...(options.commandPrefixArgs ? { commandPrefixArgs: options.commandPrefixArgs } : {}),
 		env: process.env,
 	});
@@ -256,6 +261,20 @@ describe("runExternalCli ZCode runner hooks", () => {
 		const stdoutLog = fs.readFileSync(ran.externalProcess.stdoutPath, "utf-8");
 		assert.equal(stdoutLog.includes("model.streaming"), false, "ephemeral delta lines must not land in the stdout log");
 		assert.ok(Buffer.byteLength(stdoutLog) < 1024 * 1024, "the stdout log stays far below its cap");
+	});
+
+	it("hands the resumed session id to the parser it builds", async () => {
+		const dir = tempDir();
+		const command = writeFakeZcode(path.join(dir, "bin"), `
+			process.stdout.write(JSON.stringify({ type: "session.updated", sessionId: ${JSON.stringify(CHILD_SESSION)}, payload: {} }) + "\\n");
+			process.stdout.write(JSON.stringify({ type: "turn.completed", sessionId: ${JSON.stringify(CHILD_SESSION)}, payload: { response: "Reviewed again: still correct.", resultType: "success", usage: { inputTokens: 100, outputTokens: 10 } } }) + "\\n");
+			process.exit(0);
+		`);
+		const ran = await runLaunch(dir, command, { resumeSessionId: CHILD_SESSION });
+		assert.equal(ran.exitCode, 0, ran.error ?? "run failed");
+		assert.equal(ran.parserTerminal?.state, "completed", `parser must settle the resumed run, got: ${JSON.stringify(ran.parserTerminal)}`);
+		assert.equal(ran.output, "Reviewed again: still correct.");
+		assert.equal(ran.externalProcess.externalSessionId, CHILD_SESSION);
 	});
 });
 
