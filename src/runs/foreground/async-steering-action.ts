@@ -4,10 +4,10 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { toolCall } from "../../shared/tool-call.ts";
-import type { AsyncStatus, Details, SteerActionResult, SubagentState, ToolBudgetConfig } from "../../shared/types.ts";
+import { DIRS, type AsyncStatus, type Details, type SteerActionResult, type SubagentState, type ToolBudgetConfig } from "../../shared/types.ts";
 import { readStatus } from "../../shared/utils.ts";
 import { deliverInterruptRequest, queueRevivalBrief, requestAsyncSteer, type SteerDeliveryMode, type SteerRequest } from "../background/control-channel.ts";
-import { resolveAsyncResumeTarget } from "../background/async-resume.ts";
+import { resolveAsyncResumeTarget, resolveAsyncRunLocation } from "../background/async-resume.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
 import { actionResultFromSteeringStatus, claimSteeringRecovery, createSteeringStatus, recordSteeringRequest, remainingSteeringRecoveryLimits, steeringReceipt, updateSteeringTarget, waitForSteeringAction } from "../background/steering.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
@@ -48,14 +48,32 @@ export async function steerAsyncRun(input: {
 	onRecoveryCommitted?: (requestId: string, committedAt: number) => void;
 	recover?: (limits: { timeoutMs?: number; absoluteDeadlineAt?: number; toolBudget?: ToolBudgetConfig }) => Promise<AgentToolResult<Details>>;
 }): Promise<AgentToolResult<Details>> {
-	if (!input.location.asyncDir) {
-		return {
-			content: [{ type: "text", text: `Async run '${input.runId}' has no live run directory to steer.` }],
-			isError: true,
-			details: { mode: "management", results: [] },
-		};
+	let asyncDir: string;
+	let runId = input.runId;
+	if (input.location.asyncDir) {
+		asyncDir = input.location.asyncDir;
+	} else {
+		// Only reached when the caller had no live run directory: the run may belong to a
+		// process that restarted, so resolve it by exact id or safe prefix from the async root.
+		try {
+			const resolved = resolveAsyncRunLocation({ id: runId }, DIRS.async, DIRS.results);
+			if (!resolved.asyncDir) {
+				return {
+					content: [{ type: "text", text: `Async run '${input.runId}' has no live run directory to steer.` }],
+					isError: true,
+					details: { mode: "management", results: [] },
+				};
+			}
+			asyncDir = resolved.asyncDir;
+			runId = resolved.resolvedId ?? input.runId;
+		} catch (error) {
+			return {
+				content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+				isError: true,
+				details: { mode: "management", results: [] },
+			};
+		}
 	}
-	const asyncDir = input.location.asyncDir;
 	const snapshot = input.findPendingAsks ? readStatus(asyncDir) : null;
 	if (snapshot?.mode === "single"
 		&& (!input.state.currentSessionId || ownsRun(input.state.currentSessionId, snapshot.sessionId))

@@ -10,6 +10,7 @@ import { resultFilePath, resultPayloadFileForSessionRun, resultPayloadPathForSes
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
 import { SUBAGENT_STOPPED_MESSAGE, readStatus } from "../../shared/utils.ts";
 import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../shared/child-identity.ts";
+import { resolveAsyncRunLocation } from "../background/async-resume.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
 
 function getAsyncStopTarget(
@@ -26,6 +27,20 @@ function getAsyncStopTarget(
 	if (!runId) return undefined;
 	const direct = state.asyncJobs.get(runId);
 	return direct ? { asyncId: direct.asyncId, asyncDir: direct.asyncDir } : undefined;
+}
+
+// Only reached when the in-memory tables miss: the run may belong to a process
+// that restarted, so resolve it from the async root by exact id or safe prefix.
+function resolveDiskStopTarget(
+	runId: string,
+): { target?: { asyncId: string; asyncDir: string }; error?: string } {
+	try {
+		const location = resolveAsyncRunLocation({ id: runId }, DIRS.async, DIRS.results);
+		if (!location.asyncDir) return {};
+		return { target: { asyncId: location.resolvedId ?? runId, asyncDir: location.asyncDir } };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
 }
 
 function sealPausedRun(asyncDir: string, status: AsyncStatus, resultsDir: string): string | undefined {
@@ -140,7 +155,18 @@ export function stopAsyncRun(
 	childId?: string,
 	drain?: boolean,
 ): AgentToolResult<Details> | null {
-	const target = getAsyncStopTarget(state, runId, location);
+	let target = getAsyncStopTarget(state, runId, location);
+	if (!target && runId) {
+		const fallback = resolveDiskStopTarget(runId);
+		if (fallback.error) {
+			return {
+				content: [{ type: "text", text: fallback.error }],
+				isError: true,
+				details: { mode: "management", results: [] },
+			};
+		}
+		target = fallback.target;
+	}
 	// An async workflow runs in this process: it has no runner to read a stop request, so stop it through its controller.
 	const workflowRunId = target?.asyncId ?? runId;
 	const workflowController = childId === undefined && workflowRunId ? state.workflowControllers?.get(workflowRunId) : undefined;
