@@ -1150,6 +1150,10 @@ describe("subagent extension child mode", () => {
 		const script = String.raw`
 			import registerSubagentExtension from "./index.ts";
 			import { currentCompletionOwnerId } from "./src/shared/completion-owner.ts";
+			import fs from "node:fs";
+			import { DIRS } from "./src/shared/types.ts";
+			// See the session-transition script: clear ledger entries leaked from earlier scenarios.
+			fs.rmSync(DIRS.async + "/undelivered", { recursive: true, force: true });
 			process.env.PI_OFFLINE = "1";
 			const completionOwnerId = currentCompletionOwnerId();
 			const pendingTimers = new Map();
@@ -1319,6 +1323,10 @@ describe("subagent extension child mode", () => {
 			import { writeAsyncResultFile } from "./src/runs/background/result-files.ts";
 			import { updateActiveRunIndex } from "./src/runs/background/active-run-index.ts";
 			import { DIRS } from "./src/shared/types.ts";
+			// The undelivered-completions ledger lives in the shared test DIRS root; earlier
+			// scenarios in this file may leave entries that would otherwise surface as a
+			// session-start notice on top of the exact message counts asserted below.
+			fs.rmSync(path.join(DIRS.async, "undelivered"), { recursive: true, force: true });
 			const leave = ${leave};
 			// Pi tears the old session's extension instance down and starts a new one on every session switch.
 			const makePi = () => {

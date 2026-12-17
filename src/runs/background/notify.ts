@@ -15,7 +15,7 @@ import {
 	createCompletionBatcher,
 	resolveCompletionBatchConfig,
 } from "./completion-batcher.ts";
-import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type ChildWatchdogProgress, type ChildWatchdogWarningSummary, type ParallelHandoffReference, type ScheduleOrigin, type SubagentState } from "../../shared/types.ts";
+import { DIRS, SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type ChildWatchdogProgress, type ChildWatchdogWarningSummary, type ParallelHandoffReference, type ScheduleOrigin, type SubagentState } from "../../shared/types.ts";
 import { safeTerminalText } from "../../shared/display-text.ts";
 import { COMPLETION_ACTION, type ParentWake } from "../../shared/parent-wake.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
@@ -23,6 +23,7 @@ import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines, parseKeptBranchLines, readKeptBranches, type KeptBranch } from "../shared/kept-branch-text.ts";
 import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { clearUndeliveredCompletion, recordUndeliveredCompletion, undeliveredResultPath, type UndeliveredCompletion } from "./undelivered-completions.ts";
 import { describeWorkflowResume } from "../../workflows/workflow-resume-claim.ts";
 import { isReusableWorkflowStopCause } from "../../workflows/workflow-stop-cause.ts";
 import { isStaleExtensionContextError } from "../../shared/extension-context.ts";
@@ -159,6 +160,11 @@ export interface RegisterSubagentNotifyOptions {
 	now?: () => number;
 	ownership?: Pick<ResultDeliveryOwnership, "owns">;
 	sendRegistry?: CompletionSendRegistry;
+	/** Project ledger for completions no session can deliver; injectable so tests stay isolated. */
+	undelivered?: {
+		record(entry: UndeliveredCompletion): void;
+		clear(runId: string): void;
+	};
 }
 
 export interface CompletionNotifier {
@@ -709,6 +715,31 @@ function completionBatchKey(result: CompletionNotification): string {
 	return cwd ? `cwd:${cwd}` : "unknown";
 }
 
+const UNDELIVERED_ERROR_SUMMARY_MAX_BYTES = 500;
+
+// The ledger is the fallback channel for completions no session can deliver, so it
+// keys on the run id and points at where the result already sits on disk.
+function undeliveredEntryFor(details: SubagentNotifyDetails, sessionId: string, at: number): UndeliveredCompletion | undefined {
+	const runId = details.runId ?? details.workflowRunId;
+	if (!runId) return undefined;
+	const savedOutputPath = details.childOutputs?.map((child) => child.savedOutputPath).find((value) => typeof value === "string" && value);
+	const firstPreviewLine = details.status !== "completed" && !details.resultPreview.startsWith("(no output)")
+		? (details.resultPreview.split("\n").find((line) => line.trim()) ?? "").trim()
+		: "";
+	const errorLine = firstPreviewLine ? truncateUtf8Head(firstPreviewLine, UNDELIVERED_ERROR_SUMMARY_MAX_BYTES).text : "";
+	return {
+		runId,
+		agent: details.agent,
+		sessionId,
+		status: details.status,
+		endedAt: at,
+		...(errorLine ? { error: errorLine } : {}),
+		...(savedOutputPath ? { resultPath: savedOutputPath } : { resultPath: undeliveredResultPath(DIRS.results, runId) }),
+		...(details.asyncDir ? { statusPath: `${details.asyncDir}/status.json` } : {}),
+		recordedAt: at,
+	};
+}
+
 export function buildCompletionDetails(result: CompletionNotification): SubagentNotifyDetails {
 	const agent = result.agent ?? "unknown";
 	const summary = typeof result.summary === "string" ? result.summary : "";
@@ -891,6 +922,18 @@ export default function registerSubagentNotify(
 		?? ((sessionId: string, completionOwnerId: unknown) => sessionId === state.currentSessionId
 			&& typeof completionOwnerId === "string"
 			&& completionOwnerId === state.completionOwnerId);
+	const undelivered = options.undelivered ?? {
+		record: (entry: UndeliveredCompletion) => recordUndeliveredCompletion(entry),
+		clear: (runId: string) => clearUndeliveredCompletion(runId),
+	};
+	const recordUndelivered = (details: SubagentNotifyDetails, sessionId: string) => {
+		const entry = undeliveredEntryFor(details, sessionId, now());
+		if (entry) undelivered.record(entry);
+	};
+	const clearUndelivered = (details: SubagentNotifyDetails) => {
+		const runId = details.runId ?? details.workflowRunId;
+		if (runId) undelivered.clear(runId);
+	};
 
 	const settle = (items: PendingCompletion[], accepted: boolean, reason?: NotificationReason) => {
 		for (const item of items) {
@@ -910,6 +953,9 @@ export default function registerSubagentNotify(
 			if (!owned) traceNotification(item.details.source === "foreground" ? "emit_foreground_session_mismatch" : "emit_not_owned", item.trace);
 			(owned ? accepted : rejected).push(item);
 		}
+		// A completion rejected here still belongs to a session that this process may
+		// serve later (session switch replay), so it is not recorded as undelivered; only
+		// deliver()'s not-owned fallback records the ledger.
 		settle(rejected, false);
 		const claimed: Array<{ item: PendingCompletion; claim: CompletionSendClaim }> = [];
 		for (const item of accepted) {
@@ -919,11 +965,15 @@ export default function registerSubagentNotify(
 				continue;
 			}
 			traceNotification("send_joined", item.trace);
-			void claim.outcome.then((outcome) => settle([item], outcome, outcome ? undefined : "send_failed"));
+			void claim.outcome.then((outcome) => {
+				if (outcome) clearUndelivered(item.details);
+				settle([item], outcome, outcome ? undefined : "send_failed");
+			});
 		}
 		const claimedItems = claimed.map(({ item }) => item);
 		const sent = sendCompletion(pi, claimedItems, unstartedWakes, unansweredCompletions, updateSettleSubscription, queuedNotices);
 		for (const { claim } of claimed) claim.settle?.(sent);
+		if (sent) for (const item of claimedItems) clearUndelivered(item.details);
 		settle(claimedItems, sent, sent ? "send_accepted" : "send_failed");
 	};
 	const getBatcher = (result: CompletionNotification) => {
@@ -953,6 +1003,7 @@ export default function registerSubagentNotify(
 			}
 		} else if (!ownsResult(result.sessionId, result.completionOwnerId)) {
 			traceNotification("not_owned", result);
+			recordUndelivered(buildCompletionDetails(result), result.sessionId);
 			return Promise.resolve(false);
 		}
 		if (result.intercomDelivered === true) {

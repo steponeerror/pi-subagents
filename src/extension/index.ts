@@ -33,6 +33,8 @@ import { cleanupResultIndexes, missionObserverResultCandidateFiles, resultFilePa
 import { ASYNC_RETENTION_DELAY_MS, cleanupAsyncRetention } from "../runs/background/async-retention.ts";
 import { createResultWatcher } from "../runs/background/result-watcher.ts";
 import { createResultDeliveryOwnership } from "../runs/background/result-delivery-ownership.ts";
+import { discoverUndeliveredCompletions, listUndeliveredCompletions, markUndeliveredNotified, selectUnnotifiedUndelivered, summarizeUndelivered } from "../runs/background/undelivered-completions.ts";
+import { ownsRun } from "../runs/shared/run-ownership.ts";
 import { createScheduledRunManager } from "../runs/background/scheduled-runs.ts";
 import { registerSlashCommands } from "../slash/slash-commands.ts";
 import { ADMIN_MESSAGE_TYPE } from "../slash/subagents-admin.ts";
@@ -1266,6 +1268,22 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		rpcBridge.emitReady(ctx);
 		supervisorChannel.start();
 		supervisorChannel.activateTransport();
+		// Ledger entries this session cannot claim (the owning session gets its own
+		// replay) are surfaced once per session chain as a single merged notice; delivery
+		// ownership is unchanged. subagent_status still lists them on request.
+		try {
+			// Results orphaned by a dead owner are never delivered by anyone: find them first.
+			discoverUndeliveredCompletions({ resultsDir: DIRS.results, currentSessionId: sessionId, owns: ownsRun });
+			const undelivered = listUndeliveredCompletions().filter((entry) => !sessionId || !ownsRun(sessionId, entry.sessionId));
+			const fresh = selectUnnotifiedUndelivered(undelivered, sessionId, ownsRun);
+			const notice = summarizeUndelivered(fresh);
+			if (notice) {
+				markUndeliveredNotified(fresh, sessionId);
+				parentWake.sendMessage({ customType: "subagent-undelivered-completions", content: notice, display: true }, { triggerTurn: false });
+			}
+		} catch (error) {
+			console.error("Failed to reconcile undelivered subagent completions:", error);
+		}
 	});
 
 	pi.on("session_shutdown", async (event) => {

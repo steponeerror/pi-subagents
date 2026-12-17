@@ -38,6 +38,7 @@ import { formatWorkflowKeyRevival, projectWorkflowKeyRevival } from "../../workf
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines } from "../shared/kept-branch-text.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
+import { discoverUndeliveredCompletions, formatUndeliveredStatusSection, listUndeliveredCompletions } from "./undelivered-completions.ts";
 import { foregroundChildStateLabel } from "../foreground/foreground-history.ts";
 import { waitForRunText } from "../../shared/wait-call.ts";
 import { toolCall } from "../../shared/tool-call.ts";
@@ -421,8 +422,10 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 				};
 			}
 			const waitSubscriptions = deps.state ? formatWaitSubscriptions(deps.state, deps.now?.() ?? Date.now()) : undefined;
+			discoverUndeliveredCompletions({ resultsDir, currentSessionId, owns: ownsRun }, asyncDirRoot);
+			const undeliveredSection = formatUndeliveredStatusSection(listUndeliveredCompletions(asyncDirRoot).filter((entry) => !currentSessionId || !ownsRun(currentSessionId, entry.sessionId)));
 			return {
-				content: [{ type: "text", text: [formatAsyncRunList(runs), waitSubscriptions].filter(Boolean).join("\n\n") }],
+				content: [{ type: "text", text: [formatAsyncRunList(runs), waitSubscriptions, undeliveredSection].filter(Boolean).join("\n\n") }],
 				details: { mode: "single", results: [] },
 			};
 		} catch (error) {
