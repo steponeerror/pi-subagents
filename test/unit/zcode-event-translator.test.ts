@@ -327,26 +327,34 @@ describe("ZCode event translator", () => {
 	});
 
 	describe("usage budget (full-prompt tokens)", () => {
-		it("warns once at the soft cap and aborts at the hard cap", () => {
+		it("stops at the soft cap (P1-4) and only reaches the hard cap when soft >= hard", () => {
 			const h = createHarness("driver", Date.now, { tokens: { soft: 100, hard: 500 } });
 			const softProgress = h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 5 } } });
-			assert.match(softProgress?.message ?? "", /soft limit/, "the first soft overrun warns");
-			assert.equal(h.translator.getImmediateAbortTerminal(), undefined, "soft overrun must not abort");
-			const repeat = h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 5 } } });
-			assert.ok(!(repeat?.message ?? "").includes("soft limit"), "the soft warning fires once");
-			const hardProgress = h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 250, outputTokens: 5 } } });
-			assert.match(hardProgress?.message ?? "", /usage budget/i);
+			assert.match(softProgress?.message ?? "", /soft budget reached/, "the soft overrun stops the run");
 			const abort = h.translator.getImmediateAbortTerminal();
-			assert.match(abort?.error ?? "", /usage budget/i);
-			assert.match(abort?.error ?? "", /550/);
-			assert.equal(abort?.state, "failed");
+			assert.equal(abort?.state, "failed", "a soft overrun with no tool in flight aborts immediately");
+			assert.equal(abort?.softBudget, true);
+			assert.match(abort?.error ?? "", /soft cap 100/);
+			assert.match(abort?.error ?? "", /resume with subagent_resume/);
 			const terminal = h.translator.finish();
 			assert.equal(terminal?.state, "failed");
-			assert.match(terminal?.error ?? "", /550/);
+			assert.match(terminal?.error ?? "", /soft budget reached/i);
+
+			const hardOnly = createHarness("driver", Date.now, { tokens: { soft: 500, hard: 500 } });
+			hardOnly.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 5 } } });
+			assert.equal(hardOnly.translator.getImmediateAbortTerminal(), undefined, "soft >= hard means no soft cap");
+			hardOnly.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 250, outputTokens: 5 } } });
+			assert.equal(hardOnly.translator.getImmediateAbortTerminal(), undefined, "still below the hard cap");
+			hardOnly.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 250, outputTokens: 5 } } });
+			const hardAbort = hardOnly.translator.getImmediateAbortTerminal();
+			assert.match(hardAbort?.error ?? "", /usage budget/i);
+			assert.match(hardAbort?.error ?? "", /650/);
+			assert.equal(hardAbort?.state, "failed");
+			assert.notEqual(hardAbort?.softBudget, true, "a hard abort is not a soft stop");
 		});
 
 		it("counts full-prompt tokens only: cache hits are inside inputTokens, never added", () => {
-			const h = createHarness("driver", Date.now, { tokens: { hard: 200 } });
+			const h = createHarness("driver", Date.now, { tokens: { soft: 200, hard: 200 } });
 			h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 180, cacheReadTokens: 170, outputTokens: 5 } } });
 			assert.equal(h.translator.getImmediateAbortTerminal(), undefined, "cacheReadTokens must not be stacked onto inputTokens");
 			h.feed({ type: "session.updated", sessionId: CHILD_SESSION, payload: { stopReason: "end_turn", usage: { inputTokens: 30, outputTokens: 5 } } });

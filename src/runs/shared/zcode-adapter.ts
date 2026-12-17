@@ -875,4 +875,4 @@ function finalizeLaunch(
 }
 
 // Re-exports so dispatch code needs only this module; the budget vocabulary itself lives in the translator.
-export { describeZCodeToolInput, toolBudgetUnsupportedError, ZCODE_DEFAULT_USAGE_HARD_TOKENS } from "./zcode-event-translator.ts";
+export { describeZCodeToolInput, toolBudgetUnsupportedError, ZCODE_DEFAULT_USAGE_HARD_TOKENS, ZCODE_DEFAULT_USAGE_SOFT_RATIO } from "./zcode-event-translator.ts";

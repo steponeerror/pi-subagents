@@ -1983,6 +1983,8 @@ export interface ExternalProcessStatus {
 	externalSessionId?: string;
 	/** Provider quota reset time for a 1308-style terminal. */
 	quotaResetAt?: string;
+	/** P1-4: the ZCode soft usage cap stopped this run at a safe point; subagent_resume can continue the recorded session. */
+	softBudget?: boolean;
 	machine?: ExternalCliMachineStatus;
 }
 

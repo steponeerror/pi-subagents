@@ -53,6 +53,8 @@ export interface ExternalCliParserTerminal {
 	quotaResetAt?: string;
 	/** The run completed but blew past the usage hard cap before the final report; recorded for operators. */
 	budgetExceeded?: { total: number; hardCap: number };
+	/** P1-4: the soft usage cap stopped the run at a safe point; subagent_resume can continue it. */
+	softBudget?: boolean;
 }
 
 export interface ExternalCliParser {
@@ -533,6 +535,7 @@ export function runExternalCli(input: {
 					...(stderrLog.total > stderrLog.bytes ? { stderrTruncated: true } : {}),
 					...(parserTerminal?.externalSessionId ? { externalSessionId: parserTerminal.externalSessionId } : {}),
 					...(parserTerminal?.quotaResetAt ? { quotaResetAt: parserTerminal.quotaResetAt } : {}),
+					...(parserTerminal?.softBudget === true ? { softBudget: true } : {}),
 				};
 				notifyProcess(externalProcess);
 				const stderr = stderrTail.text().trim();

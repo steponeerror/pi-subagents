@@ -74,6 +74,9 @@ export interface ZCodeUsageBudget {
 /** Default hard ceiling on cumulative full-prompt tokens (equals the retired wrapper's --max-prompt-tokens default). */
 export const ZCODE_DEFAULT_USAGE_HARD_TOKENS = 15_000_000;
 
+/** Soft-cap fraction of the hard ceiling when `usageBudget.tokens.soft` is not configured. */
+export const ZCODE_DEFAULT_USAGE_SOFT_RATIO = 0.8;
+
 /** The single error message used when a launch carries a toolBudget; keep the word "unsupported" greppable. */
 export function toolBudgetUnsupportedError(toolBudget: unknown): string {
 	return `ZCode adapter does not support toolBudget (received ${JSON.stringify(toolBudget)}); tool budgets are unsupported for external CLI runners.`;
@@ -221,7 +224,14 @@ export function createZCodeEventTranslator(input: {
 	const callbacks = input.callbacks ?? {};
 	const now = input.now ?? Date.now;
 	const hardUsageTokens = Math.max(0, input.usageBudget?.tokens?.hard ?? ZCODE_DEFAULT_USAGE_HARD_TOKENS);
-	const softUsageTokens = input.usageBudget?.tokens?.soft;
+	// A configured soft cap at or above the hard cap would never fire before the
+	// hard abort, so it reads as "no soft cap" instead of a configuration error.
+	const configuredSoftUsageTokens = input.usageBudget?.tokens?.soft;
+	const softUsageTokens = configuredSoftUsageTokens === undefined
+		? hardUsageTokens * ZCODE_DEFAULT_USAGE_SOFT_RATIO
+		: configuredSoftUsageTokens >= hardUsageTokens
+			? undefined
+			: configuredSoftUsageTokens;
 
 	let eventCount = 0;
 	let rootSessionId: string | null = null;
@@ -260,7 +270,11 @@ export function createZCodeEventTranslator(input: {
 	let plainFailTerminal: ExternalCliParserTerminal | undefined;
 	let quotaInfo: ZCodeQuotaExhaustedInfo | undefined;
 	let skippedOversizedLines = 0;
-	let softBudgetNotified = false;
+	let softBudgetStop: { total: number; softCap: number } | undefined;
+	// True from the moment a model request ends with tool calls until that batch is
+	// done (tool.updated "batch") or the next model request starts: the tools are not
+	// in flight yet, but cutting here would cancel a tool ZCode is about to run.
+	let toolCallsExpected = false;
 	let budgetExceeded: { total: number; hardCap: number } | undefined;
 	const compactions: ZCodeCompactionRecord[] = [];
 	const compactionByOperationId = new Map<string, ZCodeCompactionRecord>();
@@ -309,11 +323,30 @@ export function createZCodeEventTranslator(input: {
 
 	const currentExternalSessionId = (): string | undefined => (strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined));
 
-	/** Returns a soft-limit warning progress once; sets the abort terminal at the hard cap. */
+	/** Arms the soft-cap abort once the last in-flight tool returned and no report is in hand; returns the armed terminal. */
+	const armSoftBudgetAbort = (): typeof abortTerminal => {
+		if (abortTerminal || softBudgetStop === undefined) return undefined;
+		if (reportInHand() !== undefined) {
+			softBudgetStop = undefined;
+			return undefined;
+		}
+		if (inFlightTools.size > 0 || toolCallsExpected) return undefined;
+		const { total, softCap } = softBudgetStop;
+		const terminal: ExternalCliParserTerminal & { preservePreflightCache?: boolean } = {
+			state: "failed",
+			error: `ZCode soft budget reached: ${total} full-prompt tokens > soft cap ${softCap} (hard cap ${hardUsageTokens}). Stopped at a safe point; resume with subagent_resume to continue.`,
+			externalSessionId: currentExternalSessionId(),
+			softBudget: true,
+		};
+		abortTerminal = terminal;
+		return terminal;
+	};
+
+	/** Enforces the caps: soft stops at a safe point, hard aborts immediately. */
 	const enforceUsageBudget = (): ExternalCliParserProgress | undefined => {
 		const total = fullPromptTokens();
 		if (total > hardUsageTokens) {
-			if (abortTerminal?.error?.includes("usage budget") || budgetExceeded) return undefined;
+			if (abortTerminal?.softBudget || budgetExceeded) return undefined;
 			// The report already crossed the finish line: aborting the process would only
 			// throw it and the session id away, so let the run complete and record the
 			// overshoot on the terminal instead.
@@ -324,9 +357,13 @@ export function createZCodeEventTranslator(input: {
 			abortTerminal = { state: "failed", error: `ZCode usage budget exceeded: ${total} full-prompt tokens > hard cap ${hardUsageTokens}.`, externalSessionId: currentExternalSessionId() };
 			return progress("failed", abortTerminal.error);
 		}
-		if (softUsageTokens !== undefined && !softBudgetNotified && total > softUsageTokens) {
-			softBudgetNotified = true;
-			return progress("thinking", `usage budget soft limit exceeded: ${total} full-prompt tokens > soft cap ${softUsageTokens}.`);
+		if (softUsageTokens !== undefined && softBudgetStop === undefined && abortTerminal === undefined && total > softUsageTokens) {
+			// The report already crossed the finish line: P1-2 lets the run complete.
+			if (reportInHand() !== undefined) return undefined;
+			softBudgetStop = { total, softCap: softUsageTokens };
+			const armed = armSoftBudgetAbort();
+			if (armed) return progress("failed", armed.error);
+			return progress("thinking", `usage budget soft limit exceeded: ${total} full-prompt tokens > soft cap ${softUsageTokens}; stopping once the running tool returns.`);
 		}
 		return undefined;
 	};
@@ -367,6 +404,12 @@ export function createZCodeEventTranslator(input: {
 	const handleToolUpdated = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
 		const kind = stringValue(payload.kind);
 		const toolCallId = stringValue(payload.toolCallId);
+		if (kind === "batch") {
+			// End of the tool batch the last request asked for: a pending soft-cap stop is now at a safe point.
+			toolCallsExpected = false;
+			const armed = armSoftBudgetAbort();
+			return armed ? progress("failed", armed.error) : undefined;
+		}
 		if (!kind || !toolCallId) return undefined;
 		const sessionKind = classify(sessionId);
 
@@ -454,6 +497,10 @@ export function createZCodeEventTranslator(input: {
 				timestamp: now(),
 			} as ChildMessage;
 			childEvent({ type: "message_end", message });
+			// P1-4: a pending soft-cap stop fires only at a safe point — the last
+			// in-flight tool just returned its result.
+			armSoftBudgetAbort();
+			if (abortTerminal) return progress("failed", abortTerminal.error);
 			return switchToRemainingToolMessage(started, failed);
 		}
 
@@ -561,6 +608,12 @@ export function createZCodeEventTranslator(input: {
 		const boundaryId = stringValue(payload.boundaryId);
 		if (operationId !== undefined || boundaryId !== undefined) return handleCompactionUpdated(payload, operationId, boundaryId);
 
+		if (payload.type === "model_request_started" && isWorkSession(classify(sessionId))) {
+			// The previous request's tool batch is over once the next request starts.
+			toolCallsExpected = false;
+			const armed = armSoftBudgetAbort();
+			if (armed) return progress("failed", armed.error);
+		}
 		// P1-5: one handoff line per finished model request of the work session, so the
 		// timeline shows how the context grew even when the run dies before turn.completed.
 		if (payload.type === "model_request_completed" && isWorkSession(classify(sessionId))) {
@@ -621,6 +674,7 @@ export function createZCodeEventTranslator(input: {
 		// count (ZCode's turn.completed only fires once per user turn).
 		const usage = record(payload.usage);
 		if (usage && stringValue(payload.stopReason) !== undefined && isWorkSession(sessionKind)) {
+			toolCallsExpected = stringValue(payload.stopReason) === "tool-calls";
 			liveWorkerUsage ??= emptyBucket();
 			addUsage(liveWorkerUsage, usage);
 			const content = typeof payload.content === "string" ? payload.content : "";
@@ -848,6 +902,7 @@ export function createZCodeEventTranslator(input: {
 				timestamp: now(),
 			} as ChildMessage;
 			childEvent({ type: "message_end", message });
+			armSoftBudgetAbort();
 			return progress("tool", `← ${toolName}: oversized line skipped (${byteLength} bytes, ${skippedOversizedLines} skipped)`);
 		},
 
