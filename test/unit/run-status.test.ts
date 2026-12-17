@@ -419,6 +419,43 @@ describe("async run status inspection", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+
+		it("tells the main session a failed external run with a recorded session can be continued, and one without cannot", () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-status-"));
+			try {
+				const asyncRoot = path.join(root, "async");
+				const write = (runId: string, externalProcess: Record<string, unknown> | undefined) => {
+					const asyncDir = path.join(asyncRoot, runId);
+					fs.mkdirSync(asyncDir, { recursive: true });
+					fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({
+						runId,
+						mode: "single",
+						state: "failed",
+						error: "ZCode soft budget reached",
+						startedAt: 100,
+						lastUpdate: 200,
+						steps: [{
+							agent: "zcode",
+							status: "failed",
+							error: "ZCode soft budget reached",
+							runner: { type: "external-cli", adapter: { id: "zcode", version: 1, executionMode: "one-shot-prompt-file" }, command: "zcode", args: [], promptDelivery: "prompt-file" },
+							...(externalProcess ? { externalProcess } : {}),
+						}],
+					}, null, 2), "utf-8");
+				};
+				write("run-zcode-failed-with-session", { externalSessionId: "sess_recorded" });
+				write("run-zcode-failed-no-session", { pid: 1 });
+				const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") };
+				const withSession = textContent(inspectSubagentStatus({ id: "run-zcode-failed-with-session" }, deps));
+				assert.match(withSession, /Follow-up: subagent_resume\(\{id:"run-zcode-failed-with-session", message:"\.\.\.", index:0\}\) \(continues external session sess_recorded\)/);
+				assert.match(withSession, /Resume: available; use the Follow-up command above to continue the external session\./);
+				const withoutSession = textContent(inspectSubagentStatus({ id: "run-zcode-failed-no-session" }, deps));
+				assert.doesNotMatch(withoutSession, /Follow-up: subagent_resume/);
+				assert.match(withoutSession, /Resume: unavailable; this run recorded no external session, so there is nothing to continue\. Start a new run instead\./);
+			} finally {
+				fs.rmSync(root, { recursive: true, force: true });
+			}
+		});
 	});
 
 	it("labels external-cli safety as the adapter profile, not a measurement", () => {

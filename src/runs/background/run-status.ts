@@ -657,6 +657,7 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 					&& (control.activeChildren?.size ?? 0) > 0)
 				: [];
 			let hasExternalJobFollowUpHint = false;
+			let hasExternalCliFollowUpHint = false;
 			for (const [index, step] of (status.steps ?? []).entries()) {
 				const stepActivityText = step.status === "running" ? formatActivityLabel(step.lastActivityAt, step.activityState) : undefined;
 				const workflowChild = step.workflowKey ? workflowChildrenByKey.get(step.workflowKey) : undefined;
@@ -697,7 +698,15 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 						lines.push(`  Capabilities: stop=${runner.capabilities.stop}, steer=false, resume=${runner.capabilities.resume}, structuredOutput=false, toolEvents=false, supervisor=unsupported, forkContext=false, extensionBindings=false`);
 						lines.push(`  Unsupported steer: ${runner.unsupportedReasons.steer}`);
 						if (runner.capabilities.resume === true) {
-							if (step.status === "complete" || step.status === "completed") lines.push(`  Follow-up: ${toolCall("subagent_resume", { id: status.runId, message: "...", index })}`);
+							if (step.status === "complete" || step.status === "completed") {
+								hasExternalCliFollowUpHint = true;
+								lines.push(`  Follow-up: ${toolCall("subagent_resume", { id: status.runId, message: "...", index })}`);
+							} else if (step.externalProcess?.externalSessionId) {
+								// A failed run that recorded its external session (budget stop, quota, crash after
+								// turn.failed) continues that session; only a run without one has nothing to resume.
+								hasExternalCliFollowUpHint = true;
+								lines.push(`  Follow-up: ${toolCall("subagent_resume", { id: status.runId, message: "...", index })} (continues external session ${step.externalProcess.externalSessionId})`);
+							}
 						} else {
 							lines.push(`  Unsupported resume: ${runner.nonResumableReason}`);
 						}
@@ -756,7 +765,9 @@ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDe
 			if (status.state === "running" && !allExternal && status.mode !== "workflow") lines.push(`Steer running child: ${toolCall("subagent_steer", { id: status.runId, message: "..." })}`);
 			if (status.state !== "running") {
 				lines.push(allExternal
-					? hasExternalJobFollowUpHint ? "Resume: use the external-job follow-up hint above." : "Resume: unavailable; external runners do not persist Pi sessions."
+					? hasExternalJobFollowUpHint ? "Resume: use the external-job follow-up hint above."
+					: hasExternalCliFollowUpHint ? "Resume: available; use the Follow-up command above to continue the external session."
+					: "Resume: unavailable; this run recorded no external session, so there is nothing to continue. Start a new run instead."
 					: formatResumeGuidance(status.runId, status.steps ?? [], status.sessionFile, { stopped: status.state === "stopped" || status.stopped === true, otherSession: foreign(status.sessionId) }));
 			}
 			if (fs.existsSync(logPath)) lines.push(`Log: ${logPath}`);
