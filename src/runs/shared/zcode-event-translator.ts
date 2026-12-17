@@ -508,9 +508,12 @@ export function createZCodeEventTranslator(input: {
 	};
 
 	/**
-	 * P1-5: `HANDOFF <step> | <done> | <artifact> | <next>` lines the worker prints in
-	 * its final text. The same text can arrive twice (work-session turn.completed, then
-	 * the top-level result), so each distinct line is logged once.
+	 * P1-5: `HANDOFF <step> | <done> | <artifact> | <next>` lines the worker prints.
+	 * Each completed model request carries that request's text in a stopReason
+	 * session.updated; the final report can repeat the same lines (work-session
+	 * turn.completed, then the top-level result), so each distinct line is logged once.
+	 * The per-request capture is what makes the sidecar useful when the worker is
+	 * killed mid-turn and never writes a report (2026-12-17 acceptance foreman).
 	 */
 	const emitHandoffLines = (text: string): void => {
 		for (const line of text.split("\n")) {
@@ -678,6 +681,7 @@ export function createZCodeEventTranslator(input: {
 			liveWorkerUsage ??= emptyBucket();
 			addUsage(liveWorkerUsage, usage);
 			const content = typeof payload.content === "string" ? payload.content : "";
+			emitHandoffLines(content);
 			emitAssistantMessageEnd(content, usage, now());
 			emittedPerRequestMessageEnd = true;
 		}

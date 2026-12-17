@@ -213,6 +213,27 @@ describe("translator handoff callback plumbing", () => {
 		]);
 	});
 
+	it("captures HANDOFF lines the worker prints between tool calls, before any report exists", () => {
+		const records: ZCodeHandoffRecord[] = [];
+		const translator = createZCodeEventTranslator({
+			strategy: "direct",
+			callbacks: { onHandoffRecord: (record) => records.push(record) },
+		});
+		// Mid-turn, one long turn: each completed model request emits a stopReason
+		// session.updated whose content is the worker's text (real-machine shape,
+		// 2026-12-17 acceptance foreman). A worker killed here leaves no report behind,
+		// so these lines are all a successor can read.
+		translator.handleEvent({ type: "session.updated", sessionId: FIXTURE_SESSION, payload: { stopReason: "tool-calls", content: "HANDOFF PR#9 | merged task-01 | abc1234 | next task-02", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
+		translator.handleEvent({ type: "session.updated", sessionId: FIXTURE_SESSION, payload: { stopReason: "tool-calls", content: "HANDOFF PR#10 | merged task-02 | def5678 | next task-03", usage: { inputTokens: 12, outputTokens: 4, totalTokens: 16 } } });
+		assert.deepEqual(
+			records.filter((record) => record.kind === "handoff"),
+			[
+				{ kind: "handoff", text: "HANDOFF PR#9 | merged task-01 | abc1234 | next task-02" },
+				{ kind: "handoff", text: "HANDOFF PR#10 | merged task-02 | def5678 | next task-03" },
+			],
+		);
+	});
+
 	it("captures HANDOFF lines from the worker's own report in driver mode and logs each line once", () => {
 		const records: ZCodeHandoffRecord[] = [];
 		const translator = createZCodeEventTranslator({
