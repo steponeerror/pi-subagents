@@ -26,7 +26,7 @@ import { checkModelScope, type ResolvedModelScope } from "./model-scope.ts";
 import type { ExternalCliParser, ExternalCliParserProgress, ExternalCliParserTerminal } from "./external-cli-runner.ts";
 import { parseExternalCliJsonlEvent } from "./external-cli-runner.ts";
 import type { ExternalCliPreflightSpec } from "./external-cli-preflight.ts";
-import { toolBudgetUnsupportedError, type ZCodeExecutionStrategy, type ZCodeTranslatorCallbacks, type ZCodeUsageBudget, type ZCodeUsageSummary } from "./zcode-event-translator.ts";
+import { toolBudgetUnsupportedError, type ZCodeCompactionSummary, type ZCodeExecutionStrategy, type ZCodeHandoffRecord, type ZCodeTranslatorCallbacks, type ZCodeUsageBudget, type ZCodeUsageSummary } from "./zcode-event-translator.ts";
 import { createZCodeEventTranslator } from "./zcode-event-translator.ts";
 
 const MAX_EVENT_TYPE_LENGTH = 128;
@@ -430,7 +430,76 @@ export interface ZCodeJsonlParser extends ExternalCliParser {
 	parseStderr?(chunk: string): ExternalCliParserProgress | undefined;
 	getImmediateAbortTerminal?(): ExternalCliParserTerminal | undefined;
 	getUsage(): ZCodeUsageSummary;
+	getCompaction(): ZCodeCompactionSummary;
 	getExternalSessionId(): string | undefined;
+}
+
+/**
+ * P1-5 handoff sidecar writer: one JSON line per record, appended with a single
+ * `appendFileSync` so a killed process never leaves a torn line. Write failures
+ * degrade to one progress notice and never affect the run.
+ */
+interface ZCodeHandoffWriter {
+	append(record: ZCodeHandoffRecord): void;
+	tailLines(): string[];
+	consumeWriteFailure(): boolean;
+}
+
+function createZCodeHandoffWriter(filePath: string): ZCodeHandoffWriter {
+	let seq = 0;
+	let writeFailed = false;
+	const tail: string[] = [];
+	return {
+		append(record) {
+			if (writeFailed) return;
+			seq += 1;
+			const line = JSON.stringify({ at: new Date().toISOString(), seq, ...record });
+			try {
+				fs.appendFileSync(filePath, `${line}\n`, { encoding: "utf-8" });
+			} catch {
+				writeFailed = true;
+				return;
+			}
+			tail.push(line);
+			if (tail.length > 3) tail.shift();
+		},
+		tailLines: () => [...tail],
+		consumeWriteFailure: () => {
+			const failed = writeFailed;
+			writeFailed = false;
+			return failed;
+		},
+	};
+}
+
+/**
+ * P1-3: a bounded, greppable plain-text failure summary replacing the raw
+ * 64 KB stdout tail. Hard cap 20 lines.
+ */
+function buildZCodeFailureSummary(input: {
+	error: string;
+	usage: ZCodeUsageSummary;
+	compaction: ZCodeCompactionSummary;
+	toolCount: number;
+	externalSessionId: string | undefined;
+	handoffPath?: string;
+	handoffTail: string[];
+}): string {
+	const lines: string[] = [`error: ${input.error.replace(/\s+/g, " ").trim()}`];
+	lines.push(`usage: ${input.usage.total.inputTokens} full-prompt tokens across ${input.usage.total.modelRequestCount} model requests`);
+	lines.push(`tools: ${input.toolCount} executed`);
+	const lastWithTokens = [...input.compaction.compactions].reverse().find((entry) => entry.postCompactTokenCount !== undefined);
+	lines.push(`compactions: ${input.compaction.count}${lastWithTokens ? ` (latest ${lastWithTokens.preCompactTokenCount ?? "?"} → ${lastWithTokens.postCompactTokenCount} tokens, ${lastWithTokens.compactReason ?? "unknown reason"})` : ""}`);
+	if (input.compaction.stoppedByRapidRefillBreaker) lines.push("hint: a file or tool output may be too large; read it in smaller chunks");
+	if (input.externalSessionId !== undefined) lines.push(`session: ${input.externalSessionId}`);
+	if (input.handoffPath !== undefined) {
+		lines.push(`handoff: ${input.handoffPath}`);
+		if (input.handoffTail.length > 0) {
+			lines.push("handoff tail:");
+			for (const line of input.handoffTail) lines.push(`| ${line}`);
+		}
+	}
+	return lines.slice(0, 20).join("\n");
 }
 
 // Real stream lines start {"eventId":"…","payload":{… and only carry "type" at
@@ -447,17 +516,35 @@ export function createZCodeJsonlParser(input?: {
 	resumeSessionId?: string;
 	callbacks?: ZCodeTranslatorCallbacks;
 	usageBudget?: ZCodeUsageBudget;
+	/** P1-5: append-only `<asyncDir>/handoff.jsonl` sidecar path; omitted disables the sidecar. */
+	handoffPath?: string;
 }): ZCodeJsonlParser {
+	const handoffWriter = input?.handoffPath !== undefined ? createZCodeHandoffWriter(input.handoffPath) : undefined;
 	const translator = createZCodeEventTranslator({
 		strategy: input?.strategy ?? "driver",
 		...(input?.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
 		...(input?.callbacks !== undefined ? { callbacks: input.callbacks } : {}),
 		...(input?.usageBudget !== undefined ? { usageBudget: input.usageBudget } : {}),
+		...(handoffWriter !== undefined ? { callbacks: { ...input?.callbacks, onHandoffRecord: (record) => handoffWriter.append(record) } } : {}),
 	});
+	const failureSummary = (error: string): string =>
+		buildZCodeFailureSummary({
+			error,
+			usage: translator.getUsage(),
+			compaction: translator.getCompaction(),
+			toolCount: translator.getToolCount(),
+			externalSessionId: translator.getExternalSessionId(),
+			...(input?.handoffPath !== undefined ? { handoffPath: input.handoffPath } : {}),
+			handoffTail: handoffWriter?.tailLines() ?? [],
+		});
 	return {
 		parseLine(line) {
 			const event = parseExternalCliJsonlEvent(line, "ZCode", MAX_EVENT_TYPE_LENGTH);
-			return translator.handleEvent(event);
+			const progress = translator.handleEvent(event);
+			if (handoffWriter?.consumeWriteFailure()) {
+				return { phase: "thinking", eventCount: 0, message: "writing handoff.jsonl failed; continuing without the handoff log" };
+			}
+			return progress;
 		},
 		isEphemeralDeltaLine(prefix) {
 			return STREAMING_LINE_PREFIX.test(prefix);
@@ -475,16 +562,27 @@ export function createZCodeJsonlParser(input?: {
 			return translator.endSkippedOversizedTool(toolCallId, byteLength);
 		},
 		parseStderr(chunk) {
-			return translator.handleStderrChunk(chunk);
+			const progress = translator.handleStderrChunk(chunk);
+			if (handoffWriter?.consumeWriteFailure()) {
+				return { phase: "thinking", eventCount: 0, message: "writing handoff.jsonl failed; continuing without the handoff log" };
+			}
+			return progress;
 		},
 		getImmediateAbortTerminal() {
 			return translator.getImmediateAbortTerminal();
 		},
 		finish() {
-			return translator.finish();
+			const terminal = translator.finish();
+			if (terminal?.state === "failed" && terminal.output === undefined) {
+				return { ...terminal, output: failureSummary(terminal.error ?? "ZCode run failed.") };
+			}
+			return terminal;
 		},
 		getUsage() {
 			return translator.getUsage();
+		},
+		getCompaction() {
+			return translator.getCompaction();
 		},
 		getExternalSessionId() {
 			return translator.getExternalSessionId();
@@ -743,6 +841,7 @@ function finalizeLaunch(
 		...(input.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
 		...(input.callbacks !== undefined ? { callbacks: input.callbacks } : {}),
 		...(input.usageBudget !== undefined ? { usageBudget: input.usageBudget } : {}),
+		handoffPath: path.join(input.asyncDir, "handoff.jsonl"),
 	});
 	return {
 		command,

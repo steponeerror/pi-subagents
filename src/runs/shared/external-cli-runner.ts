@@ -51,6 +51,8 @@ export interface ExternalCliParserTerminal {
 	preservePreflightCache?: boolean;
 	/** Provider-side quota reset time, persisted on ExternalProcessStatus. */
 	quotaResetAt?: string;
+	/** The run completed but blew past the usage hard cap before the final report; recorded for operators. */
+	budgetExceeded?: { total: number; hardCap: number };
 }
 
 export interface ExternalCliParser {
@@ -279,6 +281,8 @@ export function runExternalCli(input: {
 		let pendingLineEphemeral = false;
 		let parserError: Error | undefined;
 		let parserTerminal: ExternalCliParserTerminal | undefined;
+		/** True when parserTerminal came from a mid-stream immediate abort (P1-2: close re-queries finish()). */
+		let parserTerminalFromAbort = false;
 		let latestProgress: ExternalCliParserProgress | undefined;
 		let progressTimer: NodeJS.Timeout | undefined;
 		let timedOut = false;
@@ -335,6 +339,7 @@ export function runExternalCli(input: {
 			const terminal = input.parser.getImmediateAbortTerminal?.();
 			if (!terminal) return;
 			parserTerminal = terminal;
+			parserTerminalFromAbort = true;
 			if (processTree && processPid !== undefined && !settled) termination = terminateExternalProcessTree(processPid, processTree);
 		};
 		const parseLine = (line: Buffer, byteLength = line.length): boolean => {
@@ -500,6 +505,21 @@ export function runExternalCli(input: {
 			input.registerStop?.(undefined);
 			void (async () => {
 				const treeProof = termination ? await termination : processTree ? await processTree.finishAfterWriterClose() : undefined;
+				// P1-2: a terminal that came from an immediate abort predates the stream's
+				// final events (the killed process's stdout may never reach "end"), so
+				// re-query the parser's settled verdict; adopt it when it produced one.
+				if (parserTerminalFromAbort && !parserError && input.parser) {
+					try {
+						const refined = input.parser.finish();
+						if (refined) {
+							if (Buffer.byteLength(refined.output ?? "", "utf-8") > limits.parserOutputBytes || Buffer.byteLength(refined.error ?? "", "utf-8") > 4 * 1024) {
+								failParser(new Error("External CLI parser terminal output exceeded its byte limit."));
+							} else {
+								parserTerminal = refined;
+							}
+						}
+					} catch (error) { failParser(error); }
+				}
 				const endedAt = Date.now();
 				const externalProcess: ExternalProcessStatus = {
 					...initialProcess,
@@ -526,8 +546,21 @@ export function runExternalCli(input: {
 						? input.timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE
 						: spawnError?.message ?? parserFailure ?? treeFailure ?? (exitCode === 0 ? undefined : stderr || `External CLI exited with code ${exitCode}.`);
 				if (error && input.preflight && !parserError && parserTerminal?.preservePreflightCache !== true) invalidateExternalCliPreflight(input.command, input.preflight, classifyInvalidation(error));
+				// P1-3: a structured parser output (failure summaries included) beats the
+				// raw 64 KB stdout tail; the full stream still goes to the stdout log.
+				const parserOutput = !parserError && parserTerminal?.output !== undefined && parserTerminal.output.length > 0 ? parserTerminal.output : undefined;
+				const logPointers = [`stdout log: ${stdoutPath}`];
+				// Only point at the stderr log when it holds something: an empty file is noise in a 20-line summary.
+				try {
+					if (fs.statSync(stderrPath).size > 0) logPointers.push(`stderr log: ${stderrPath}`);
+				} catch {
+					/* the log never got created; nothing to point at */
+				}
+				const output = parserOutput !== undefined && parserTerminal?.state === "failed"
+					? `${parserOutput.trimEnd()}\n${logPointers.join("\n")}`
+					: (parserOutput ?? (!parserError && parserTerminal?.state === "completed" ? parserTerminal.output ?? "" : stdoutTail.text())).trim();
 				const result: ExternalCliRunResult = {
-					output: (!parserError && parserTerminal?.state === "completed" ? parserTerminal.output ?? "" : stdoutTail.text()).trim(),
+					output,
 					exitCode: timedOut || stopped || spawnError || parserFailure || treeFailure ? 1 : exitCode,
 					...(error ? { error } : {}),
 					...(timedOut ? { timedOut: true } : {}),

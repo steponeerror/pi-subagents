@@ -34,9 +34,36 @@ export interface ZCodeQuotaExhaustedInfo {
 	message: string;
 }
 
+export type ZCodeHandoffRecord =
+	| { kind: "tool"; tool: string; target: string; status: "started" | "completed" | "failed" }
+	| { kind: "compaction"; compactReason?: string; preCompactTokenCount?: number; postCompactTokenCount?: number }
+	| { kind: "model_request"; request: number; inputTokens?: number; outputTokens?: number; cumulativeInputTokens: number; finishReason?: string }
+	| { kind: "handoff"; text: string };
+
+export interface ZCodeCompactionRecord {
+	operationId?: string;
+	boundaryId?: string;
+	status?: string;
+	trigger?: string;
+	compactReason?: string;
+	attempt?: number;
+	preCompactTokenCount?: number;
+	postCompactTokenCount?: number;
+	truePostCompactTokenCount?: number;
+}
+
+export interface ZCodeCompactionSummary {
+	/** Compaction operations observed (started, completed, and skipped attempts all count). */
+	count: number;
+	/** Set when turn.failed carried attribution.reason "compact_rapid_refill_breaker". */
+	stoppedByRapidRefillBreaker: boolean;
+	compactions: ZCodeCompactionRecord[];
+}
+
 export interface ZCodeTranslatorCallbacks {
 	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
 	onChildEvent?: (event: ChildEvent) => void;
+	onHandoffRecord?: (record: ZCodeHandoffRecord) => void;
 }
 
 /** ZCode has no tool-budget channel; a writer who sets one gets a launch error, not silence. */
@@ -70,6 +97,9 @@ export interface ZCodeEventTranslator {
 		quotaResetAt?: string;
 	}) | undefined;
 	getUsage(): ZCodeUsageSummary;
+	/** Tool calls started by the work session so far (P1-3 failure summary). */
+	getToolCount(): number;
+	getCompaction(): ZCodeCompactionSummary;
 	getExternalSessionId(): string | undefined;
 }
 
@@ -231,6 +261,12 @@ export function createZCodeEventTranslator(input: {
 	let quotaInfo: ZCodeQuotaExhaustedInfo | undefined;
 	let skippedOversizedLines = 0;
 	let softBudgetNotified = false;
+	let budgetExceeded: { total: number; hardCap: number } | undefined;
+	const compactions: ZCodeCompactionRecord[] = [];
+	const compactionByOperationId = new Map<string, ZCodeCompactionRecord>();
+	const pendingCompactionBoundaries = new Map<string, { preCompactTokenCount?: number; postCompactTokenCount?: number; truePostCompactTokenCount?: number; compactReason?: string }>();
+	let stoppedByRapidRefillBreaker = false;
+	const emittedHandoffLines = new Set<string>();
 
 	// On a resumed run the single session being followed IS the work session: its
 	// child prefix marks the previous run's worker, not a foreign child, so events
@@ -265,12 +301,27 @@ export function createZCodeEventTranslator(input: {
 		return total;
 	};
 
+	/** The report the run would finish with if the stream ended right now. */
+	const reportInHand = (): string | undefined => {
+		if (strategy === "driver") return childReport?.trim() || textOf(rootAgentResult?.content).trim() || undefined;
+		return finalResult?.response?.trim() || directReport?.trim() || undefined;
+	};
+
+	const currentExternalSessionId = (): string | undefined => (strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined));
+
 	/** Returns a soft-limit warning progress once; sets the abort terminal at the hard cap. */
 	const enforceUsageBudget = (): ExternalCliParserProgress | undefined => {
 		const total = fullPromptTokens();
 		if (total > hardUsageTokens) {
-			if (abortTerminal?.error?.includes("usage budget")) return undefined;
-			abortTerminal = { state: "failed", error: `ZCode usage budget exceeded: ${total} full-prompt tokens > hard cap ${hardUsageTokens}.` };
+			if (abortTerminal?.error?.includes("usage budget") || budgetExceeded) return undefined;
+			// The report already crossed the finish line: aborting the process would only
+			// throw it and the session id away, so let the run complete and record the
+			// overshoot on the terminal instead.
+			if (reportInHand() !== undefined) {
+				budgetExceeded = { total, hardCap: hardUsageTokens };
+				return progress("thinking", `usage budget exceeded: ${total} full-prompt tokens > hard cap ${hardUsageTokens}, but the final report is already in hand; completing without aborting.`);
+			}
+			abortTerminal = { state: "failed", error: `ZCode usage budget exceeded: ${total} full-prompt tokens > hard cap ${hardUsageTokens}.`, externalSessionId: currentExternalSessionId() };
 			return progress("failed", abortTerminal.error);
 		}
 		if (softUsageTokens !== undefined && !softBudgetNotified && total > softUsageTokens) {
@@ -292,7 +343,7 @@ export function createZCodeEventTranslator(input: {
 		const resetAt = extractResetAt(messageSource);
 		const resets = resetAt ? ` Quota resets at ${resetAt}.` : " Quota reset time unknown.";
 		quotaInfo = { code: "1308", ...(resetAt !== undefined ? { resetAt } : {}), message: `ZCode 5-hour quota exhausted (provider code 1308; non-retryable).${resets}` };
-		abortTerminal = { state: "failed", error: quotaInfo.message, preservePreflightCache: true, ...(resetAt !== undefined ? { quotaResetAt: resetAt } : {}) };
+		abortTerminal = { state: "failed", error: quotaInfo.message, externalSessionId: currentExternalSessionId(), preservePreflightCache: true, ...(resetAt !== undefined ? { quotaResetAt: resetAt } : {}) };
 	};
 
 	const formatToolStartMessage = (): string => {
@@ -338,8 +389,10 @@ export function createZCodeEventTranslator(input: {
 				return undefined;
 			}
 			if (!isWorkSession(sessionKind)) return undefined;
-			inFlightTools.set(toolCallId, { name: toolName, summary: entry?.summary ?? describeZCodeToolInput(toolName, undefined), startedAt: now() });
+			const toolSummary = entry?.summary ?? describeZCodeToolInput(toolName, undefined);
+			inFlightTools.set(toolCallId, { name: toolName, summary: toolSummary, startedAt: now() });
 			workerToolCount += 1;
+			callbacks.onHandoffRecord?.({ kind: "tool", tool: toolName, target: toolSummary, status: "started" });
 			childEvent({ type: "tool_execution_start", toolCallId, toolName, args: entry?.input ?? {} });
 			return progress("tool", formatToolStartMessage());
 		}
@@ -390,6 +443,7 @@ export function createZCodeEventTranslator(input: {
 			const started = inFlightTools.get(toolCallId) ?? { name: toolName, summary: entry?.summary ?? "", startedAt: now() };
 			inFlightTools.delete(toolCallId);
 			lastToolProgressAt.delete(toolCallId);
+			callbacks.onHandoffRecord?.({ kind: "tool", tool: toolName, target: started.summary, status: failed ? "failed" : "completed" });
 			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: failed });
 			const message = {
 				role: "toolResult",
@@ -406,6 +460,91 @@ export function createZCodeEventTranslator(input: {
 		return undefined;
 	};
 
+	/**
+	 * P1-5: `HANDOFF <step> | <done> | <artifact> | <next>` lines the worker prints in
+	 * its final text. The same text can arrive twice (work-session turn.completed, then
+	 * the top-level result), so each distinct line is logged once.
+	 */
+	const emitHandoffLines = (text: string): void => {
+		for (const line of text.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed.startsWith("HANDOFF ") || emittedHandoffLines.has(trimmed)) continue;
+			emittedHandoffLines.add(trimmed);
+			callbacks.onHandoffRecord?.({ kind: "handoff", text: trimmed });
+		}
+	};
+
+	const compactionNumber = (record: ZCodeCompactionRecord): number => compactions.indexOf(record) + 1;
+
+	const compactionDoneProgress = (record: ZCodeCompactionRecord): ExternalCliParserProgress =>
+		progress("thinking", `compaction #${compactionNumber(record)} done: ${record.preCompactTokenCount ?? "?"} → ${record.postCompactTokenCount ?? "?"} tokens (true ${record.truePostCompactTokenCount ?? "?"})`);
+
+	/**
+	 * P1-8: `session.updated` compaction events are recognized by payload shape —
+	 * `operationId` marks the operation lifecycle (skipped/started/completed),
+	 * `boundaryId` marks the boundary summary with pre/post token counts. The
+	 * boundary usually arrives between the operation's started and completed
+	 * events; its tokens merge into the operation's record, and the done progress
+	 * is emitted once per merged boundary.
+	 */
+	const handleCompactionUpdated = (payload: Record<string, unknown>, operationId: string | undefined, boundaryId: string | undefined): ExternalCliParserProgress | undefined => {
+		if (operationId === undefined && boundaryId !== undefined) {
+			const linked = [...compactionByOperationId.values()].find((candidate) => candidate.boundaryId === boundaryId);
+			if (!linked) {
+				pendingCompactionBoundaries.set(boundaryId, {
+					...(finiteNumber(payload.preCompactTokenCount) !== undefined ? { preCompactTokenCount: finiteNumber(payload.preCompactTokenCount) } : {}),
+					...(finiteNumber(payload.postCompactTokenCount) !== undefined ? { postCompactTokenCount: finiteNumber(payload.postCompactTokenCount) } : {}),
+					...(finiteNumber(payload.truePostCompactTokenCount) !== undefined ? { truePostCompactTokenCount: finiteNumber(payload.truePostCompactTokenCount) } : {}),
+					...(stringValue(payload.compactReason) !== undefined ? { compactReason: stringValue(payload.compactReason) } : {}),
+				});
+				return undefined;
+			}
+			const pre = finiteNumber(payload.preCompactTokenCount);
+			const post = finiteNumber(payload.postCompactTokenCount);
+			const truePost = finiteNumber(payload.truePostCompactTokenCount);
+			if (pre !== undefined) linked.preCompactTokenCount = pre;
+			if (post !== undefined) linked.postCompactTokenCount = post;
+			if (truePost !== undefined) linked.truePostCompactTokenCount = truePost;
+			const reason = stringValue(payload.compactReason);
+			if (reason !== undefined) linked.compactReason ??= reason;
+			callbacks.onHandoffRecord?.({ kind: "compaction", ...(linked.compactReason !== undefined ? { compactReason: linked.compactReason } : {}), ...(linked.preCompactTokenCount !== undefined ? { preCompactTokenCount: linked.preCompactTokenCount } : {}), ...(linked.postCompactTokenCount !== undefined ? { postCompactTokenCount: linked.postCompactTokenCount } : {}) });
+			return compactionDoneProgress(linked);
+		}
+
+		let record = compactionByOperationId.get(operationId!);
+		if (!record) {
+			record = { operationId };
+			compactions.push(record);
+			compactionByOperationId.set(operationId!, record);
+		}
+		const trigger = stringValue(payload.trigger);
+		const reason = stringValue(payload.compactReason);
+		const attempt = finiteNumber(payload.attempt);
+		const pre = finiteNumber(payload.preCompactTokenCount);
+		if (trigger !== undefined) record.trigger ??= trigger;
+		if (reason !== undefined) record.compactReason ??= reason;
+		if (attempt !== undefined) record.attempt ??= attempt;
+		if (pre !== undefined) record.preCompactTokenCount ??= pre;
+		if (boundaryId !== undefined) {
+			record.boundaryId = boundaryId;
+			const pending = pendingCompactionBoundaries.get(boundaryId);
+			if (pending) {
+				pendingCompactionBoundaries.delete(boundaryId);
+				if (pending.preCompactTokenCount !== undefined) record.preCompactTokenCount = pending.preCompactTokenCount;
+				if (pending.postCompactTokenCount !== undefined) record.postCompactTokenCount = pending.postCompactTokenCount;
+				if (pending.truePostCompactTokenCount !== undefined) record.truePostCompactTokenCount = pending.truePostCompactTokenCount;
+				if (pending.compactReason !== undefined) record.compactReason ??= pending.compactReason;
+				callbacks.onHandoffRecord?.({ kind: "compaction", ...(record.compactReason !== undefined ? { compactReason: record.compactReason } : {}), ...(record.preCompactTokenCount !== undefined ? { preCompactTokenCount: record.preCompactTokenCount } : {}), ...(record.postCompactTokenCount !== undefined ? { postCompactTokenCount: record.postCompactTokenCount } : {}) });
+				return compactionDoneProgress(record);
+			}
+		}
+		const status = stringValue(payload.status);
+		if (status !== undefined) record.status = status;
+		if (status === "started") return progress("thinking", `compaction #${compactionNumber(record)} started (${record.preCompactTokenCount ?? "?"} tokens, ${record.compactReason ?? "unknown reason"})`);
+		if (status === "skipped") return progress("thinking", `compaction #${compactionNumber(record)} skipped (${record.compactReason ?? "unknown reason"})`);
+		return undefined;
+	};
+
 	const handleSessionUpdated = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
 		const childSessionId = stringValue(payload.childSessionId);
 		if (childSessionId !== undefined) {
@@ -415,6 +554,30 @@ export function createZCodeEventTranslator(input: {
 			if (parentToolCallId !== undefined) rootAgentToolCallId = parentToolCallId;
 			const status = stringValue(payload.status);
 			if (status === "completed" || status === "failed") childAgentEndStatus = status;
+			return undefined;
+		}
+
+		const operationId = stringValue(payload.operationId);
+		const boundaryId = stringValue(payload.boundaryId);
+		if (operationId !== undefined || boundaryId !== undefined) return handleCompactionUpdated(payload, operationId, boundaryId);
+
+		// P1-5: one handoff line per finished model request of the work session, so the
+		// timeline shows how the context grew even when the run dies before turn.completed.
+		if (payload.type === "model_request_completed" && isWorkSession(classify(sessionId))) {
+			handoffModelRequests += 1;
+			const usage = record(payload.usage);
+			const inputTokens = finiteNumber(usage?.inputTokens);
+			const outputTokens = finiteNumber(usage?.outputTokens);
+			const finishReason = stringValue(payload.finishReason);
+			callbacks.onHandoffRecord?.({
+				kind: "model_request",
+				request: handoffModelRequests,
+				...(inputTokens !== undefined ? { inputTokens } : {}),
+				...(outputTokens !== undefined ? { outputTokens } : {}),
+				// Usage of this request is folded in later (turn.completed), so add it here for a running total.
+				cumulativeInputTokens: fullPromptTokens() + (inputTokens ?? 0),
+				...(finishReason !== undefined ? { finishReason } : {}),
+			});
 			return undefined;
 		}
 
@@ -521,7 +684,10 @@ export function createZCodeEventTranslator(input: {
 				liveWorkerUsage = undefined;
 			}
 			if (resultType !== null) childResultType = resultType;
-			if (response.length > 0) childReport = response;
+			if (response.length > 0) {
+				childReport = response;
+				emitHandoffLines(response);
+			}
 			// Legacy-stream fallback: only emit when this turn had no per-request
 			// message_end events, so turns and tokens are never counted twice.
 			if (strategy === "driver" && !emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
@@ -537,8 +703,10 @@ export function createZCodeEventTranslator(input: {
 			addUsage(rootUsage, usage);
 			liveWorkerUsage = undefined;
 			if (strategy === "direct") {
-				if (response.length > 0) directReport = response;
-				// Same legacy-stream fallback as the driver branch above.
+				if (response.length > 0) {
+					directReport = response;
+					emitHandoffLines(response);
+				}				// Same legacy-stream fallback as the driver branch above.
 				if (!emittedPerRequestMessageEnd) emitAssistantMessageEnd(response, usage, timestamp);
 				emittedPerRequestMessageEnd = false;
 			}
@@ -547,6 +715,8 @@ export function createZCodeEventTranslator(input: {
 
 		return undefined;
 	};
+
+	let handoffModelRequests = 0;
 
 	const handleTurnStarted = (payload: Record<string, unknown>, sessionId: string | null): ExternalCliParserProgress | undefined => {
 		const sessionKind = classify(sessionId);
@@ -584,6 +754,7 @@ export function createZCodeEventTranslator(input: {
 		const response = typeof event.response === "string" ? event.response : "";
 		const usage = record(event.usage);
 		finalResult = { response, usage };
+		emitHandoffLines(response);
 		// `result.usage` mirrors the root session's own turn.completed usage; only
 		// fold it in when no root turn.completed was ever seen, so the same tokens
 		// are never counted twice.
@@ -601,7 +772,8 @@ export function createZCodeEventTranslator(input: {
 			markQuotaExhausted(`${message}`);
 			return progress("failed", `quota exhausted (1308)${quotaInfo?.resetAt ? `, reset at ${quotaInfo.resetAt}` : ""}`);
 		}
-		plainFailTerminal = { state: "failed", error: message };
+		if (attribution?.reason === "compact_rapid_refill_breaker") stoppedByRapidRefillBreaker = true;
+		plainFailTerminal = { state: "failed", error: message, externalSessionId: currentExternalSessionId() };
 		return progress("failed", message);
 	};
 
@@ -665,6 +837,7 @@ export function createZCodeEventTranslator(input: {
 			const toolName = entry?.name ?? "unknown";
 			inFlightTools.delete(toolCallId);
 			lastToolProgressAt.delete(toolCallId);
+			callbacks.onHandoffRecord?.({ kind: "tool", tool: toolName, target: entry?.summary ?? "", status: "failed" });
 			childEvent({ type: "tool_execution_end", toolCallId, toolName, isError: true });
 			const message = {
 				role: "toolResult",
@@ -683,6 +856,21 @@ export function createZCodeEventTranslator(input: {
 		},
 
 		finish() {
+			// P1-2: a budget overshoot with the report already produced completes the
+			// run and records the overshoot instead of discarding the report as a
+			// session-less failure.
+			const budgetOvershot = budgetExceeded !== undefined || abortTerminal?.error?.includes("usage budget") === true;
+			const budgetReport = budgetOvershot ? reportInHand() : undefined;
+			if (budgetReport && !LAUNCHER_DONE_PATTERN.test(budgetReport)) {
+				return {
+					state: "completed",
+					output: budgetReport,
+					externalSessionId: currentExternalSessionId(),
+					rootSessionId: rootSessionId ?? undefined,
+					usage: this.getUsage(),
+					...(budgetExceeded !== undefined ? { budgetExceeded } : {}),
+				};
+			}
 			if (abortTerminal) {
 				return { ...abortTerminal, externalSessionId: strategy === "driver" ? (lastChildSessionId ?? rootSessionId ?? undefined) : (rootSessionId ?? undefined), rootSessionId: rootSessionId ?? undefined, usage: this.getUsage(), ...(quotaInfo?.resetAt !== undefined ? { quotaResetAt: quotaInfo.resetAt } : {}) };
 			}
@@ -736,6 +924,14 @@ export function createZCodeEventTranslator(input: {
 				child.reasoningTokens += liveWorkerUsage.reasoningTokens;
 			}
 			return { root, child, total: sumBuckets(root, child) };
+		},
+
+		getCompaction() {
+			return { count: compactions.length, stoppedByRapidRefillBreaker, compactions: compactions.map((entry) => ({ ...entry })) };
+		},
+
+		getToolCount() {
+			return workerToolCount;
 		},
 
 		getExternalSessionId() {
